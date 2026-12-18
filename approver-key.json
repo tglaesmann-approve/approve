@@ -1,0 +1,14 @@
+{
+ "v": 1,
+ "rp": "tglaesmann-approve.github.io",
+ "origin": "https://tglaesmann-approve.github.io",
+ "hub": "https://home.tmg-hub.com",
+ "keys": [
+  {
+   "id": "JRIE0J6qtFrNeHVW9QzPM9y4SYPVMMbktuBVTP35_bY",
+   "alg": -7,
+   "x": "3mbclGs2kR6mi4Iu7Bm5tG-yVZbsJiezP3WYhtQR7YE",
+   "y": "sH9VppESSfRHHTJqfKyWAe-_6JHcsp3WQIu0J4JTtR8"
+  }
+ ]
+}
