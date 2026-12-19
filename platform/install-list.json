@@ -1,0 +1,10 @@
+{
+ "v": 1,
+ "packages": [
+  {"id": "Tailscale.Tailscale", "source": "winget", "version": "1.106.6", "admin": true, "url": "https://tailscale.com/download/windows"},
+  {"id": "Python.Python.3.12", "source": "winget", "version": "3.12.10", "admin": false, "url": "https://www.python.org/downloads/windows/"},
+  {"id": "Git.Git", "source": "winget", "version": "2.56.1.2", "admin": false, "url": "https://git-scm.com/downloads/win"},
+  {"id": "Anthropic.ClaudeCode", "source": "winget", "version": "2.1.351", "admin": false, "url": "https://docs.claude.com/en/docs/claude-code/setup"},
+  {"id": "Bitwarden.CLI", "source": "winget", "version": "2026.11.2", "admin": false, "url": "https://bitwarden.com/help/cli/"}
+ ]
+}
