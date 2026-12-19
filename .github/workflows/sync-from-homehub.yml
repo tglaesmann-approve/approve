@@ -1,0 +1,54 @@
+# Approval repo: .github/workflows/sync-from-homehub.yml
+# "Sync from HomeHub": copies the approval page, the helper and the platform install list from HomeHub at ONE commit.
+# Runs only on GitHub when the owner presses "Run workflow". Reads HomeHub with a READ-ONLY token stored as the
+# Actions secret HOMEHUB_READ (fine-grained: only tglaesmann/HomeHub, Contents: Read-only). Writes only this repo.
+# Computers still take nothing without the owner's passkey review on the approval page.
+name: Sync from HomeHub
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "HomeHub commit or branch (default: main)"
+        required: false
+        default: "main"
+permissions:
+  contents: write
+concurrency: sync-from-homehub
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the input
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          echo "$REF" | grep -Eq '^([0-9a-f]{40}|[A-Za-z0-9._/-]{1,100})$' || { echo "bad ref"; exit 1; }
+      - name: This repo
+        uses: actions/checkout@v4
+        with:
+          path: approve
+      - name: HomeHub (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: tglaesmann/HomeHub
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.HOMEHUB_READ }}
+          path: homehub
+          persist-credentials: false
+      - name: Copy and commit (page + helper first, then the list on its own)
+        working-directory: approve
+        run: |
+          set -eu
+          SHA=$(git -C ../homehub rev-parse --short=7 HEAD)
+          git config user.name "HomeHub sync"
+          git config user.email "sync@users.noreply.github.com"
+          for f in index.html approve.js review.js style.css onboard.ps1; do cp "../homehub/assets/approve-page/$f" "$f"; done
+          cp ../homehub/helper/homehub_helper.py homehub_helper.py
+          git add index.html approve.js review.js style.css onboard.ps1 homehub_helper.py
+          if ! git diff --cached --quiet; then git commit -m "helper from HomeHub $SHA"; fi
+          mkdir -p platform
+          cp ../homehub/assets/approve-page/platform/install-list.json platform/install-list.json
+          git add platform/install-list.json
+          if ! git diff --cached --quiet; then git commit -m "platform list from HomeHub $SHA"; fi
+          git push origin HEAD:main
+          echo "Done. Review + authorize on your approval page." >> "$GITHUB_STEP_SUMMARY"
