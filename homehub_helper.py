@@ -34,8 +34,8 @@ Standard library only. It never listens on a port: it DIALS OUT to the hub over 
            default branch, the file at exactly that commit in the approval repo), installs what is missing for THIS
            user (Windows: winget --scope user), queues admin items, opens the sign-ins, sends the hub words only.
            T-034: ONE Bitwarden sign-in first can stand in for the Tailscale and GitHub sign-ins (two items in the
-           vault folder "HomeHub", each into its tool's own store; bw locked again; use_vault). Claude Code keeps its
-           own /login.
+           vault folder "Project registry" (T-035), each into its tool's own store; bw locked again; use_vault).
+           Claude Code keeps its own /login.
   admin  - (T-033) in an admin session (SSH over Tailscale, or Run as administrator): shows the queued admin items,
            reads the list again from GitHub, and installs them for every user only on a typed "yes".
   --selftest - the helper checks itself, with a dry round (a signed update runs it before it replaces this file; the
@@ -95,7 +95,7 @@ import urllib.parse
 import urllib.request
 
 VERSION = 1              # the signed message format (homehub/machines.py)
-HELPER_VERSION = 5       # this file's own version: a signed update must name a HIGHER one (no downgrade)
+HELPER_VERSION = 6       # this file's own version: a signed update must name a HIGHER one (no downgrade)
 HELPER_DATE = "2026-12-19"
 MAX_ANSWER = 256 * 1024   # the hub caps its answers below this (homehub/machines.py MAX_ANSWER)
 NAMESPACE = "homehub-machine"
@@ -2144,26 +2144,29 @@ def signin_cmd(pid: str) -> list:
 
 # ---------------------------------------------------------------- T-034: ONE Bitwarden sign-in for two sign-ins
 # The owner signs in to Bitwarden once (his master password + Bitwarden's own two-step login, typed into `bw` itself,
-# never into this file). Two Login items in his vault folder "HomeHub" hold the secrets in their Password field; each
+# never into this file). Two Login items in his vault folder "Project registry" hold the secrets in their Password field; each
 # goes into the tool's OWN store: GitHub -> Git Credential Manager (`git credential-manager store`, stdin; skipped
 # without GCM); Tailscale -> a file in the folder onboard.ps1 made, which the ELEVATED step opens once (no links),
 # checks, moves into the admin-only folder and hands to `tailscale up --auth-key=file:<path>`. Then `bw lock`. A
 # secret is never printed, logged, sent to the hub or put on a command line; BW_SESSION lives only in the environment
 # of the `bw` calls (never os.environ). A missing (or odd-looking) item = that tool's normal sign-in. Claude Code is
 # NOT taken from the vault (review HOLD on 398b71e): it keeps its own /login (Remote Control needs that sign-in).
-VAULT_FOLDER = "HomeHub"
-VAULT_ITEMS = {"tailscale": "HomeHub Tailscale", "github": "HomeHub GitHub"}
+VAULT_FOLDER = "Project registry"   # T-035: owner 2026-12-19 (he already has a folder "homehub")
+VAULT_ITEMS = {"tailscale": "Project registry Tailscale", "github": "Project registry GitHub"}
 VAULT_SHAPES = {"tailscale": re.compile(r"tskey-[A-Za-z0-9-]{10,200}"),
                 "github": re.compile(r"ghp_[A-Za-z0-9]{36,251}|github_pat_[A-Za-z0-9_]{20,251}")}
 VAULT_KEY_FILE = "tailscale.key"   # in the folder onboard.ps1 passes as --vault-dir (Administrators + SYSTEM; he may add / delete)
 _BW_SESSION = re.compile(r"[A-Za-z0-9+/=_-]{20,400}")
-VAULT_STEPS = """Make these once in Bitwarden (web vault or app), in a folder named exactly HomeHub - each a LOGIN item:
-  1. "HomeHub Tailscale": Password = a Tailscale auth key made for THIS computer (admin console -> Settings -> Keys ->
-     Generate auth key: NOT reusable (one-off), a short expiry (1 day), Pre-approved, Tags = your computers' tag,
-     e.g. tag:homehub; it starts with tskey-auth-). Make a new one for the next computer.
-  2. "HomeHub GitHub": Username = your GitHub login, Password = a GitHub token for this computer (GitHub -> Settings ->
-     Developer settings -> Personal access tokens; fine-grained, only the repositories it needs).
-A missing item only means that tool asks you to sign in the normal way. Claude Code: sign in there yourself (/login)."""
+VAULT_STEPS = """Make these ONCE in Bitwarden (web vault or app), in a folder named exactly Project registry - each a LOGIN
+item; every computer reuses the same two (nothing new per computer):
+  1. "Project registry Tailscale": Password = ONE reusable Tailscale auth key (admin console -> Settings -> Keys ->
+     Generate auth key: Reusable, expiry 90 days, Pre-approved, Tags = your computers' tag, e.g. tag:homehub; it
+     starts with tskey-auth-). Make a new one only when it expires.
+  2. "Project registry GitHub": Username = your GitHub login, Password = ONE shared GitHub fine-grained token
+     (GitHub -> Settings -> Developer settings -> Personal access tokens -> Fine-grained: Repository access = All
+     repositories, Permissions -> Contents = Read and write, an expiry under a year).
+A missing item only means that tool asks you to sign in the normal way. Claude Code: sign in there yourself (/login).
+(Next: just-in-time access replaces the shared GitHub token.)"""
 
 
 def bw_exe() -> str:
