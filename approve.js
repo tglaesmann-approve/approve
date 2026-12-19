@@ -13,14 +13,18 @@
 //     bytes as homehub/machines.py and helper/homehub_helper.py approve_challenge - and the page sends the answer
 //     back to the hub named in approver-key.json (never one from the address), in the fragment again.
 //  4. Helper update (the hub never hands out the helper): shows the commit the file came from, its message
-//     ("helper from HomeHub <sha>" by convention) + a compare link to the previous helper commit (api.github.com, no token); one tap signs sha256("homehub-helper-v1\n" + canonical {n, sha, t, version}) for the helper in
-//     this repo (sha computed here); the hub relays it; each machine checks it and the file itself.
+//     ("helper from HomeHub <sha>" by convention) and links to a REVIEW of the change since the previous helper commit
+//     (review.js, T-032); after the review one tap signs sha256("homehub-helper-v1\n" + canonical {n, sha, t,
+//     version}) for the helper in this repo (sha computed here, and checked against the reviewed commit's file); the
+//     hub relays it; each machine checks it and the file itself.
+//  5. Review a change (review.js, T-032): #review=1&k=..&r=..&b=..&h=.. - files, packages, diffs, then authorize.
 // The machine's helper checks everything itself with the keys it pinned at first set-up.
 (function () {
   "use strict";
   var CTX = "homehub-approve-v2";
   var UCTX = "homehub-helper-v1";
   var HELPER = "homehub_helper.py";
+  var ONBOARD = "onboard.ps1";   // T-033: the Windows onboarding package (this repository only, never the hub)
   var TTL = 24 * 3600;
   var MAXN = 1e12;   // a higher approval number is refused: such a link may not come from his hub
   var BACK = "/home/mystuff/project/approved";
@@ -140,6 +144,31 @@
       if (!v) { return null; }
       return sha256(buf).then(function (h) { return { sha: hex(h), version: Number(v[1]), date: dt ? dt[1] : "?" }; });
     }).catch(function () { return null; });
+  }
+
+  // T-033: onboard.ps1 in THIS repository: its SHA-256 (computed here); null if missing
+  function loadOnboard() {
+    return fetch(ONBOARD, { cache: "no-store", credentials: "omit" }).then(function (r) {
+      return r.ok ? r.arrayBuffer() : null;
+    }).then(function (buf) {
+      return buf ? sha256(buf).then(function (h) { return { sha: hex(h) }; }) : null;
+    }).catch(function () { return null; });
+  }
+  // the Windows onboarding line (tests/approve_line.py onboard mirrors it): download onboard.ps1, compare the hash
+  // computed HERE, only then run it as this user; with a code = first set-up, without = "check this computer"
+  function onboardLine(page, ob, helper, code, fps, hub) {
+    var run = "powershell -NoProfile -ExecutionPolicy Bypass -File $o -Page '" + page + "' -HelperSha '" + helper.sha + "'";
+    if (code) {
+      run += " -Hub '" + hub + "' -Machine '" + code[1] + "'";
+    }
+    run += " -Approver '" + SRC + "' -Keys '" + fps.join(",") + "'";   // the admin copy pins these (fix round)
+    if (code) {
+      run = "$env:HOMEHUB_SETUP_TOKEN = '" + code[2] + "'; " + run + "; Remove-Item Env:HOMEHUB_SETUP_TOKEN";
+    }
+    return "$d = Join-Path $env:TEMP (\"hh-\" + [guid]::NewGuid()); New-Item -ItemType Directory $d | Out-Null; " +
+      "$o = Join-Path $d \"" + ONBOARD + "\"; Invoke-WebRequest -UseBasicParsing -Uri '" + page + ONBOARD + "' -OutFile $o; " +
+      "if ((Get-FileHash -Algorithm SHA256 $o).Hash -eq '" + ob.sha + "') { " + run + " } " +
+      "else { throw 'Hash mismatch: onboarding was NOT run.' }";
   }
 
   function say(el, text) { el.textContent = text; el.hidden = !text; }
@@ -291,13 +320,30 @@
 
   // ---------------------------------------------------------------- 3. set up a machine (the line comes from HERE)
   var CODE = /^([a-z0-9][a-z0-9-]{0,39})\.([A-Za-z0-9_-]{20,100})$/;
-  function machineSetup(keys, helper) {
+  function machineSetup(keys, helper, ob) {
     var bad = $("m-bad"), box = $("m-code");
     copyable("m-unix", "m-copy-unix");
     copyable("m-win", "m-copy-win");
+    copyable("m-onb", "m-copy-onb");
+    copyable("m-chk", "m-copy-chk");
+    var page = location.origin + location.pathname.replace(/[^/]*$/, "");
+    $("m-check").addEventListener("click", function () {   // T-033: no code = check a Windows computer again
+      say(bad, "");
+      if (!ob || !helper) { say(bad, ONBOARD + " or " + HELPER + " isn't in this repository: upload both first."); return; }
+      if (!keys || keys.keys.length < 2) { say(bad, "approver-key.json needs your two approval passkeys first."); return; }
+      if (!/^\/(?:[A-Za-z0-9._-]{1,100}\/)?(?:[A-Za-z0-9._-]{1,100})?$/.test(location.pathname)) {
+        say(bad, "Open this page at its plain address (https://<org>.github.io/<repository>/).");
+        return;
+      }
+      Promise.all(keys.keys.map(fingerprint)).then(function (fps) {
+        $("m-chk").value = onboardLine(page, ob, helper, null, fps, "");
+        $("m-chk-out").hidden = false;
+      });
+    });
     $("m-go").addEventListener("click", function () {
       say(bad, "");
       $("m-out").hidden = true;
+      $("m-other").hidden = true;
       var c = CODE.exec(String(box.value || "").trim());
       if (!c) { say(bad, "Paste the set-up code from your hub (My Stuff -> Projects -> the machine -> Set it up)."); return; }
       if (!keys) { say(bad, "approver-key.json isn't in this repository yet (or isn't right): make the approval passkeys first."); return; }
@@ -322,59 +368,67 @@
           "Invoke-WebRequest -UseBasicParsing -Uri '" + url + "' -OutFile $f; " +
           "if ((Get-FileHash -Algorithm SHA256 $f).Hash -eq '" + helper.sha + "') { $env:HOMEHUB_SETUP_TOKEN = $t; " +
           "python $f " + args + "; Remove-Item Env:HOMEHUB_SETUP_TOKEN } else { throw 'Hash mismatch: the helper was NOT run.' }";
+        $("m-onb").value = ob ? onboardLine(page, ob, helper, c, fps, keys.hub) : "";
+        $("m-onb-box").hidden = !ob;
         $("m-sha").textContent = helper.sha;
         $("m-ver").textContent = String(helper.version) + " (" + helper.date + ")";
         $("m-fps").textContent = fps.join("  ");
         $("m-out").hidden = false;
+        $("m-other").hidden = false;
       });
     });
   }
 
-  // ---------------------------------------------------------------- 4. a signed helper update (one tap)
-  // which commit of THIS repository the helper file came from + a compare link to the previous helper commit, so the
-  // owner sees what changed before he taps (GitHub's public API, no token; the hub plays no part)
-  function helperCommits() {
+  // ---------------------------------------------------------------- 4. a signed helper update (review first, T-032)
+  // which commit of THIS repository the helper file came from + its message; the owner REVIEWS the change from the
+  // previous helper commit (review.js: files, diffs, jumps) and authorizes there (GitHub's public API, no token)
+  function helperCommits(helper) {
     var api = "https://api.github.com/repos/" + SRC + "/commits?path=" + HELPER + "&per_page=2";
     fetch(api, { cache: "no-store", credentials: "omit", headers: { Accept: "application/vnd.github+json" } })
       .then(function (r) { return r.ok ? r.json() : null; }).then(function (rows) {
-        var hexs = (Array.isArray(rows) ? rows : []).map(function (x) { return x && x.sha; })
+        rows = Array.isArray(rows) ? rows : [];
+        var hexs = rows.map(function (x) { return x && x.sha; })
           .filter(function (x) { return typeof x === "string" && /^[0-9a-f]{40}$/.test(x); });
         if (!hexs.length) { $("u-commit").textContent = "(GitHub didn't say)"; return; }
         $("u-commit").textContent = hexs[0].slice(0, 12);
         // the commit's message (text only): the publisher writes "helper from HomeHub <sha>" there = the source commit
         var msg = rows[0] && rows[0].commit && typeof rows[0].commit.message === "string" ? rows[0].commit.message : "";
         $("u-msg").textContent = msg.split("\n")[0].slice(0, 200) || "(no message)";
-        var a = $("u-compare");
-        a.href = "https://github.com/" + SRC + (hexs[1] ? "/compare/" + hexs[1] + "..." + hexs[0] : "/commit/" + hexs[0]);
-        a.textContent = hexs[1] ? "See what changed since the previous helper (" + hexs[1].slice(0, 12) + ")" :
-          "See this commit (the first helper here)";
-        a.hidden = false;
+        // the change to review: from the previous helper commit (or, for the first helper here, its parent)
+        var par = rows[0] && Array.isArray(rows[0].parents) && rows[0].parents[0] ? rows[0].parents[0].sha : "";
+        var base = hexs[1] || (typeof par === "string" && /^[0-9a-f]{40}$/.test(par) ? par : "");
+        if (!base || !helper) { return; }
+        var go = $("u-review");
+        go.href = window.HHReview.link(SRC, base, hexs[0], "helper");
+        go.hidden = false;
       }).catch(function () { $("u-commit").textContent = "(GitHub didn't answer)"; });
   }
 
   function helperUpdate(keys, helper) {
-    var bad = $("u-bad"), go = $("u-go");
-    if (!helper) { say(bad, HELPER + " isn't in this repository (or names no version): upload the new one first."); go.disabled = true; return; }
+    var bad = $("u-bad");
+    if (!helper) { say(bad, HELPER + " isn't in this repository (or names no version): upload the new one first."); return; }
     $("u-ver").textContent = String(helper.version) + " (" + helper.date + ")";
     $("u-sha").textContent = helper.sha;
-    helperCommits();
-    if (!keys) { say(bad, "approver-key.json isn't in this repository yet: make the approval passkeys first."); go.disabled = true; return; }
-    go.addEventListener("click", function () {
-      go.disabled = true;
-      say(bad, "");
-      var n = Date.now(), u = { sha: helper.sha, version: helper.version, t: Math.floor(n / 1000), n: n };
-      updateChallenge(u).then(function (ch) { return assertWith(keys, ch); }).then(function (a) {
-        var answer = { u: 1, sha: u.sha, version: u.version, t: u.t, n: u.n, a: a };
-        var url = keys.hub + BACK + "#u=" + b64u(enc.encode(JSON.stringify(answer)));
-        $("u-back").href = url;
-        $("u-done").hidden = false;
-        location.assign(url);
-      }).catch(function (e) {
-        go.disabled = false;
-        say(bad, e && e.message && e.message.indexOf("approval passkey") >= 0 ? e.message :
-            "Not approved (the passkey was cancelled or didn't answer). Nothing was sent.");
-      });
+    helperCommits(helper);
+    if (!keys) { say(bad, "approver-key.json isn't in this repository yet: make the approval passkeys first."); }
+  }
+
+  // the T-028 helper update signature, unchanged (machines with helper 3 check exactly this): one tap signs
+  // sha256("homehub-helper-v1\n" + canonical {n, sha, t, version}); called by review.js after the review
+  function signUpdate(keys, helper) {
+    var n = Date.now(), u = { sha: helper.sha, version: helper.version, t: Math.floor(n / 1000), n: n };
+    return updateChallenge(u).then(function (ch) { return assertWith(keys, ch); }).then(function (a) {
+      var answer = { u: 1, sha: u.sha, version: u.version, t: u.t, n: u.n, a: a };
+      backTo(keys, "#u=" + b64u(enc.encode(JSON.stringify(answer))));
     });
+  }
+
+  // back to the hub named in approver-key.json (never one from the address), the answer in the fragment
+  function backTo(keys, frag) {
+    var url = keys.hub + BACK + frag;
+    $("rv-hub").href = url;
+    $("rv-done").hidden = false;
+    location.assign(url);
   }
 
   // ---------------------------------------------------------------- start
@@ -392,10 +446,17 @@
     // the hub never links to "Set up a machine" (fix round: it must not pick where a set-up goes): the owner opens
     // this page from his own bookmark and pastes the code
     var frag = String(location.hash || "");
-    Promise.all([loadKeys(), loadHelper()]).then(function (got) {
-      var keys = got[0], helper = got[1];
+    // a review link opened from this page (Update the helper -> Review) changes only the fragment: start afresh
+    window.addEventListener("hashchange", function () { location.reload(); });
+    Promise.all([loadKeys(), loadHelper(), loadOnboard()]).then(function (got) {
+      var keys = got[0], helper = got[1], ob = got[2];
       var o = asked();
-      if (o) {
+      if (window.HHReview && window.HHReview.isReview(frag)) {   // T-032: review a change, then authorize it
+        window.HHReview.start({ keys: keys, helper: helper, SRC: SRC, HELPER: HELPER, canonical: canonical,
+          sha256: sha256, hex: hex, enc: enc, b64u: b64u, assertWith: assertWith,
+          back: function (f) { backTo(keys, f); }, signUpdate: function (h) { return signUpdate(keys, h); } });
+        if (!window.PublicKeyCredential) { $("rv-go").disabled = true; }
+      } else if (o) {
         showAsk(o, keys);
         if (!window.PublicKeyCredential) { $("a-go").disabled = true; }
       } else if (frag.length > 1) {
@@ -405,7 +466,7 @@
         if (!keys || keys.keys.length < 2) { $("setup").open = true; }
       }
       setup(keys);
-      machineSetup(keys, helper);
+      machineSetup(keys, helper, ob);
       helperUpdate(keys, helper);
     });
   }

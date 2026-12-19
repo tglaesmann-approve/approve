@@ -29,3 +29,41 @@ details { margin: 24px 0; border-top: 1px solid var(--line); padding-top: 8px; }
 summary { cursor: pointer; min-height: 48px; display: list-item; padding: 8px 0; }
 [hidden] { display: none !important; }
 a { color: var(--accent); }
+/* T-032 review mode: files, packages, diffs (mobile first, 390 px) */
+h3 { font-size: 20px; margin: 20px 0 6px; }
+a.btn { display: inline-block; font-weight: 600; min-height: 48px; padding: 11px 20px; border-radius: 24px;
+        background: var(--accent); color: var(--bg); text-decoration: none; }
+button.quiet { background: transparent; color: var(--accent); border: 1px solid var(--line); padding: 8px 14px; }
+button.quiet[aria-pressed="true"] { background: var(--line); color: var(--ink); }
+.rvfiles, .rvpkl, .rvcommits { list-style: none; padding: 0; margin: 0; }
+.rvcommits li { padding: 4px 0; border-bottom: 1px solid var(--line); }
+.rvfile { display: block; width: 100%; text-align: left; background: transparent; color: var(--ink); border-radius: 8px;
+          border: 1px solid var(--line); margin: 6px 0; padding: 10px 12px; font-weight: 400; }
+.rvname { display: block; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 15px; overflow-wrap: anywhere; }
+.rvst { font-size: 14px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; margin-right: 6px; }
+.rvcount, .rvfrom { display: block; font-size: 15px; }
+.rvadd, .rvnew { color: var(--add); font-weight: 600; }
+.rvdel, .rvold { color: var(--del); font-weight: 600; }
+.rvpk { border: 1px solid var(--line); border-radius: 8px; padding: 4px 12px; margin: 8px 0; }
+.rvpk h4 { margin: 8px 0 4px; font-size: 16px; overflow-wrap: anywhere; }
+.rvpkl li { padding: 8px 0; border-top: 1px solid var(--line); }
+.rvpk-added .rvst { color: var(--add); } .rvpk-removed .rvst { color: var(--del); } .rvpk-changed .rvst { color: var(--warn); }
+.rvurl { font-size: 15px; overflow-wrap: anywhere; }
+.rvbar { position: sticky; top: 0; background: var(--bg); border-bottom: 1px solid var(--line); padding: 4px 0; z-index: 1; }
+.rvbar p { margin: 4px 0; }
+.rvbtns button { min-height: 44px; margin: 2px 4px 2px 0; }
+.rvtitle code { font-size: 15px; }
+.code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.45; border: 1px solid var(--line);
+        border-radius: 8px; overflow: hidden; }
+.ln { display: grid; grid-template-columns: 3.4em 1.2em minmax(0, 1fr); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ln .no { text-align: right; padding-right: 6px; color: var(--muted); user-select: none; }
+.ln .mk { user-select: none; text-align: center; }
+.ln .tx { min-width: 0; }
+.ln-add { background: var(--addbg); } .ln-del { background: var(--delbg); }
+.ln-hunk, .ln-note { color: var(--muted); background: var(--line); padding: 2px 6px; display: block; }
+.ln.cur { outline: 3px solid var(--accent); outline-offset: -3px; scroll-margin-top: 140px; }
+:root { --add: #1a7f37; --del: #b3261e; --addbg: #e6ffec; --delbg: #ffebe9; }
+@media (prefers-color-scheme: dark) { :root { --add: #7ee2a8; --del: #f2b8b5; --addbg: #12361f; --delbg: #3d1416; } }
+.ln.hid .tx { outline: 2px dashed var(--err); }
+label.tick { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: center; min-height: 48px; font-weight: 600; }
+label.tick input { width: 24px; height: 24px; }

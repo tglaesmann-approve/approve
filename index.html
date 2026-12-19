@@ -7,6 +7,7 @@
 <meta name="referrer" content="no-referrer">
 <title>HomeHub approvals</title>
 <link rel="stylesheet" href="style.css">
+<script src="review.js" defer></script>
 <script src="approve.js" defer></script>
 </head>
 <body>
@@ -42,6 +43,63 @@ so only the first one you send counts. For the next one, go back to the project'
 <p id="a-bad" class="err" role="alert" hidden></p>
 <p><button id="a-go" type="button">Approve with my approval passkey</button></p>
 <p id="a-done" hidden>Approved. Taking you back to your hub... <a id="a-back" href="#" rel="noopener noreferrer">Go back to
+the hub</a></p>
+</section>
+
+<section id="review" hidden>
+<h2>Review a change, then authorize it</h2>
+<p class="muted small">Everything below comes from GitHub (this page asks api.github.com itself, without a sign-in),
+never from your hub. The link only names the repository and the two versions; look at what changed, then authorize
+exactly the new version.</p>
+<dl class="facts">
+<dt>What</dt><dd id="rv-kind"></dd>
+<dt>Repository on GitHub</dt><dd><code id="rv-repo"></code></dd>
+<dt>Old version (commit)</dt><dd><code id="rv-base"></code></dd>
+<dt>New version (commit) - the one you authorize</dt><dd><code id="rv-head"></code></dd>
+<dt>Must be on the main branch</dt><dd><code id="rv-branch"></code></dd>
+</dl>
+<p id="rv-gh"></p>
+<p id="rv-wait" class="muted" hidden></p>
+<p id="rv-private" class="err" hidden>This list's repository isn't public, so this page can't show it to you.
+Nothing can be authorized here: an install list must live where this page can read it (ask the PM).</p>
+<p id="rv-sum"></p>
+<p id="rv-main" class="err" role="alert" hidden></p>
+<p id="rv-big" class="warn" hidden></p>
+<details id="rv-commits-box"><summary>Commits (<span id="rv-commits-n">0</span>)</summary><ul id="rv-commits" class="rvcommits"></ul></details>
+<div id="rv-pk" hidden>
+<h3>Packages</h3>
+<p class="muted small">From each changed install list: what is new, removed or changed, old version -&gt; new, and the
+address the list gives as the package's official page.</p>
+<div id="rv-pk-body"></div>
+</div>
+<div id="rv-list">
+<h3>Files (<span id="rv-files-n">0</span>)</h3>
+<p class="muted small">Tap a file to see its changes.</p>
+<ul id="rv-files" class="rvfiles"></ul>
+</div>
+<div id="rv-view" hidden>
+<div class="rvbar">
+<p class="rvtitle"><code id="rv-v-name"></code></p>
+<p class="rvbtns"><button id="rv-back" type="button" class="quiet">All files</button>
+<button id="rv-mode-diff" type="button" class="quiet" aria-pressed="true">Changes</button>
+<button id="rv-mode-file" type="button" class="quiet" aria-pressed="false">Whole file</button></p>
+<p class="rvbtns"><button id="rv-prev" type="button" aria-label="Previous change">&uarr; Previous</button>
+<button id="rv-next" type="button" aria-label="Next change">Next &darr;</button> <span id="rv-pos" class="muted small"></span></p>
+</div>
+<p id="rv-v-note" class="muted" hidden></p>
+<p id="rv-v-hid" class="err" role="alert" hidden></p>
+<p id="rv-v-gh" class="small"></p>
+<div id="rv-code" class="code"></div>
+</div>
+<h3>Authorize</h3>
+<p class="muted small">Your approval passkey signs the repository, the two versions above, what it is and the time. A
+computer takes exactly the new version and checks the signature itself with the passkeys it pinned.</p>
+<p id="rv-nolist" class="err" role="alert" hidden></p>
+<div id="rv-unseen" class="warn" hidden><p id="rv-unseen-t"></p>
+<label class="tick"><input type="checkbox" id="rv-checked"> I checked them on github.com</label></div>
+<p id="rv-bad" class="err" role="alert" hidden></p>
+<p><button id="rv-go" type="button" disabled>Authorize this exact version</button></p>
+<p id="rv-done" hidden>Authorized. Taking you back to your hub... <a id="rv-hub" href="#" rel="noopener noreferrer">Go back to
 the hub</a></p>
 </section>
 
@@ -98,12 +156,37 @@ downloads the helper, runs it only when the hash matches, and pins exactly these
 <p id="m-bad" class="err" role="alert" hidden></p>
 <p><button id="m-go" type="button">Make the set-up line</button></p>
 <div id="m-out" hidden>
+<div id="m-onb-box" hidden>
+<label for="m-onb">Windows: the whole onboarding package (recommended)</label>
+<textarea id="m-onb" readonly rows="7"></textarea>
+<p><button id="m-copy-onb" type="button">Copy</button></p>
+<p class="muted small">Paste it in a NORMAL PowerShell window (not as administrator). It downloads onboard.ps1 from
+THIS repository and runs it only when its SHA-256 is the one this page computed. It installs Python for you if
+needed, sets up the helper, then checks this computer against your PLATFORM install list (only a version you
+authorized with your passkey here; the computer checks that itself): installs what is missing for you, keeps admin
+items waiting for your OK, opens each sign-in (Tailscale, GitHub, Claude Code) and tells your hub the result. At the
+end it offers an admin-only copy of the helper + SSH (key only, Tailscale only) so you can OK admin items from your
+phone. It never asks for a password: a Windows (UAC) prompt is yours to click.</p>
+</div>
+</div>
+<h3>Check this computer again (Windows, no code)</h3>
+<p class="muted small">Run the onboarding package again on a computer that is already set up: it takes a newer
+platform list you authorized, fills gaps and reports to your hub. Safe to run any time.</p>
+<p><button id="m-check" type="button">Make the check line</button></p>
+<div id="m-chk-out" hidden>
+<textarea id="m-chk" readonly rows="5" aria-label="Windows check line"></textarea>
+<p><button id="m-copy-chk" type="button">Copy</button></p>
+</div>
+<div id="m-other" hidden>
+<details>
+<summary>Other ways (Linux or Mac, or the helper alone on Windows)</summary>
 <label for="m-unix">Linux or Mac</label>
 <textarea id="m-unix" readonly rows="7"></textarea>
 <p><button id="m-copy-unix" type="button">Copy</button></p>
-<label for="m-win">Windows (PowerShell)</label>
+<label for="m-win">Windows (PowerShell): the helper alone</label>
 <textarea id="m-win" readonly rows="7"></textarea>
 <p><button id="m-copy-win" type="button">Copy</button></p>
+</details>
 <dl class="facts">
 <dt>Helper version</dt><dd id="m-ver"></dd>
 <dt>Its SHA-256 (computed by this page)</dt><dd><code id="m-sha"></code></dd>
@@ -118,19 +201,17 @@ yourself, here.</p>
 <summary><h2>Update the helper on your machines</h2> <span class="muted small">(tap to open)</span></summary>
 <p>The hub never hands out the helper. Put the new <code>homehub_helper.py</code> in this repository first, taken from
 HomeHub's own repository on GitHub (you or the PM publish it - never from the hub), and look at what changed (the link
-below). Then approve it here with one passkey tap: your hub passes it on, and each machine installs it only if the
-file's SHA-256 is this one and its version is higher than the one it runs (it tests the new helper first and keeps the
-previous one to fall back to).</p>
+below: every file, line by line). Then authorize it there with one passkey tap: your hub passes it on, and each
+machine installs it only if the file's SHA-256 is this one and its version is higher than the one it runs (it tests the
+new helper first and keeps the previous one to fall back to).</p>
 <dl class="facts">
 <dt>Helper in this repository</dt><dd id="u-ver"></dd>
 <dt>Its SHA-256 (computed by this page)</dt><dd><code id="u-sha"></code></dd>
-<dt>From commit</dt><dd><code id="u-commit"></code> <a id="u-compare" href="#" rel="noopener noreferrer" hidden></a></dd>
+<dt>From commit</dt><dd><code id="u-commit"></code></dd>
 <dt>Its message (the source: "helper from HomeHub &lt;commit&gt;")</dt><dd id="u-msg"></dd>
 </dl>
 <p id="u-bad" class="err" role="alert" hidden></p>
-<p><button id="u-go" type="button">Approve this helper update</button></p>
-<p id="u-done" hidden>Approved. Taking you back to your hub... <a id="u-back" href="#" rel="noopener noreferrer">Go back to
-the hub</a></p>
+<p><a id="u-review" class="btn" href="#" hidden>Review this update, then authorize it</a></p>
 </details>
 
 <section id="about">

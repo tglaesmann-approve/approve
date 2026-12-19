@@ -18,6 +18,26 @@ Standard library only. It never listens on a port: it DIALS OUT to the hub over 
   approver - (re)pin at this machine: shows approver-key.json from GitHub and pins NEW keys only on a typed "yes"
            (adding a key needs the owner here; dropping one never does).
   reset-counter - (typed yes) the approval counter starts again at 0 when the page refuses a number above 10^12.
+  autostart - (T-031) makes this computer start the helper's heartbeat loop by itself, as THIS user, no admin: a
+           systemd user unit (Linux / Pi), a LaunchAgent (Mac), a scheduled task at sign-in (Windows). A step that
+           needs admin (systemd linger: start before anyone signs in) is printed as a line to copy, never done here.
+           `autostart --off` takes it away again. Enrol offers it at the end.
+  loop   - what auto-start runs (through the launcher): every few minutes (default 5, at most once a minute) a
+           heartbeat to the hub = the same signed /mx/check, with the boot health check (disk space, Tailscale,
+           auto-start; the hub adds the clock and the report has Claude Code + the git login). The hub alerts the
+           owner when a machine goes silent and when it comes back or restarted. The loop takes no offers and no
+           updates (a `check` the owner runs does), never runs anything the hub sends, and stops for good when the hub
+           doesn't know the machine or its key any more (a removed machine must not count wrong tries against his
+           address).
+  install - (T-033) "check this computer", safe to run again: takes a newer PLATFORM install list the owner authorized
+           with his passkey on the approval page (relayed by the hub, every check made HERE: pinned key, chain,
+           default branch, the file at exactly that commit in the approval repo), installs what is missing for THIS
+           user (Windows: winget --scope user), queues admin items, opens the sign-ins, sends the hub words only.
+           T-034: ONE Bitwarden sign-in first can stand in for the Tailscale and GitHub sign-ins (two items in the
+           vault folder "HomeHub", each into its tool's own store; bw locked again; use_vault). Claude Code keeps its
+           own /login.
+  admin  - (T-033) in an admin session (SSH over Tailscale, or Run as administrator): shows the queued admin items,
+           reads the list again from GitHub, and installs them for every user only on a typed "yes".
   --selftest - the helper checks itself, with a dry round (a signed update runs it before it replaces this file; the
            launcher before every start). The hub never hands out this file: it comes from the approval repo on GitHub.
 
@@ -75,8 +95,8 @@ import urllib.parse
 import urllib.request
 
 VERSION = 1              # the signed message format (homehub/machines.py)
-HELPER_VERSION = 2       # this file's own version: a signed update must name a HIGHER one (no downgrade)
-HELPER_DATE = "2026-12-18"
+HELPER_VERSION = 5       # this file's own version: a signed update must name a HIGHER one (no downgrade)
+HELPER_DATE = "2026-12-19"
 MAX_ANSWER = 256 * 1024   # the hub caps its answers below this (homehub/machines.py MAX_ANSWER)
 NAMESPACE = "homehub-machine"
 REPORT_KEYS = ("python", "git", "github_login", "claude_installed", "claude_signed_in", "projects_folder")
@@ -99,6 +119,7 @@ ERRORS = {"token": "The set-up code has ended or was already used. Get a new one
           "signature": "The hub refused this machine's signature. Set it up again.",
           "time": "This computer's clock is too far off. Fix the time and try again.",
           "bad": "The hub refused the message. Make sure you run the newest helper (from your approval page)."}
+UNREACHABLE = "Couldn't reach the hub. Check the internet connection and try again."
 _SAFE = re.compile(r"[^A-Za-z0-9 ._+()/:@-]")
 _LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
@@ -106,11 +127,54 @@ _TOKEN = re.compile(r"[A-Za-z0-9_-]{20,100}")
 
 
 class HelperError(Exception):
-    pass
+    def __init__(self, text: str = "", word: str = ""):
+        super().__init__(text)
+        self.word = word   # send(): the hub's fixed error word, or "net" (the hub couldn't be reached)
 
 
 # ---------------------------------------------------------------- places
+def _known_folder(csidl: int) -> str:
+    """A Windows known folder from the shell API (never from an environment variable the user can set); '' elsewhere."""
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes  # noqa: PLC0415 - Windows only
+        buf = ctypes.create_unicode_buffer(520)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf) == 0:
+            return buf.value
+    except (ImportError, AttributeError, OSError):
+        pass
+    return ""
+
+
+# T-033 fix round: the ADMIN copy of this file (C:\ProgramData\HomeHub\homehub.py, Administrators + SYSTEM only,
+# put there by the elevated SSH set-up with its SHA-256 checked) is the ONLY thing `admin` runs from. In that copy every
+# path, the GitHub address and the state come from fixed places, never from the user's environment or files.
+ADMIN_DIR = os.path.join(_known_folder(0x23), "HomeHub") if os.name == "nt" else ""   # CSIDL_COMMON_APPDATA
+ADMIN_FILE = "homehub.py"
+ADMIN_MODE = bool(ADMIN_DIR) and os.path.normcase(os.path.dirname(os.path.abspath(__file__))) == os.path.normcase(ADMIN_DIR)
+
+
+def program_files() -> str:
+    return _known_folder(0x26)   # CSIDL_PROGRAM_FILES
+
+
+def admin_python() -> str:
+    """The all-users Python the admin step runs with (installed by the elevated set-up, under Program Files)."""
+    pf = program_files()
+    return os.path.join(pf, "Python312", "python.exe") if pf else ""
+
+
+def admin_line() -> str:
+    """What the owner types in an admin session (SSH via Tailscale) to OK admin items."""
+    py = admin_python() or r"C:\Program Files\Python312\python.exe"
+    copy = (ADMIN_DIR or r"C:\ProgramData\HomeHub") + "\\" + ADMIN_FILE
+    return '"' + py + '" -I "' + copy + '" admin'
+
+
 def config_dir() -> str:
+    if ADMIN_MODE:   # the admin copy keeps its own trust + list state next to itself (admin-only)
+        return ADMIN_DIR
     over = os.environ.get("HOMEHUB_HELPER_CONFIG")
     if over:
         return os.path.abspath(over)
@@ -122,11 +186,13 @@ def config_dir() -> str:
 def _paths() -> dict:
     d = config_dir()
     return {"dir": d, "key": os.path.join(d, "machine_key"), "pub": os.path.join(d, "machine_key.pub"),
-            "conf": os.path.join(d, "config.json"), "self": os.path.join(d, "homehub_helper.py"),
+            "conf": os.path.join(d, "config.json"),
+            "self": os.path.join(d, ADMIN_FILE if ADMIN_MODE else "homehub_helper.py"),
             "trust": os.path.join(d, "trust.json"), "list": os.path.join(d, "projects.json"),
             "log": os.path.join(d, "accepted.log"), "launch": os.path.join(d, LAUNCHER_NAME),
             "upd": os.path.join(d, "update.json"), "failed": os.path.join(d, "update_failed"),
-            "tries": os.path.join(d, "selftest_tries")}
+            "tries": os.path.join(d, "selftest_tries"), "platform": os.path.join(d, "platform.json"),
+            "admin": os.path.join(d, "admin.json"), "offer_upd": os.path.join(d, "update_offer.json")}
 
 
 def self_sha() -> str:
@@ -209,11 +275,17 @@ def github_login() -> dict:
         m = re.search(r"Hi ([A-Za-z0-9-]{1,39})! You've successfully authenticated", so + se)
         if m:
             return {"ok": True, "v": _short("ssh: " + m.group(1))}
+    if _which("git"):   # T-033: Git for Windows' credential manager (its account NAMES only; never a token)
+        c, so, _ = _run(["git", "credential-manager", "github", "list"], timeout=30, env={"GCM_INTERACTIVE": "never"})
+        names = [w.strip() for w in so.splitlines() if _LOGIN.fullmatch(w.strip())] if c == 0 else []
+        if names:
+            return {"ok": True, "v": _short("gcm: " + names[0])}
     return {"ok": False, "v": ""}
 
 
 def claude_signed_in() -> dict:
-    """Signed in = Claude Code recorded an account (~/.claude.json "oauthAccount"; only whether it is there is read)."""
+    """Signed in = Claude Code recorded an account (~/.claude.json "oauthAccount"; only whether it is there is read).
+    T-034 review: a long-lived token never counts (Claude Code keeps its own /login: Remote Control needs it)."""
     try:
         with open(os.path.expanduser("~/.claude.json"), encoding="utf-8") as f:
             d = json.load(f)
@@ -278,13 +350,19 @@ def send(hub: str, path: str, p: dict, fields: dict) -> dict:
         except ValueError:
             ans = {}
         if not isinstance(ans, dict) or "error" not in ans:
-            ans = {"ok": False, "error": "token" if e.code == 404 else "slow" if e.code == 429 else "bad"}
+            if e.code >= 500:   # the hub (or the tunnel in front of it) is down: not the hub's refusal
+                raise HelperError(UNREACHABLE, "net") from None
+            # no word from the hub itself (a bare 404 / 400, a page from something in front of it): "http" - the
+            # loop never stops for good on it (only on the hub's own JSON words), it waits longer
+            w = "token" if e.code == 404 else "slow" if e.code == 429 else "bad"
+            raise HelperError(ERRORS[w], "slow" if w == "slow" else "http") from None
     except (urllib.error.URLError, OSError, ValueError):
-        raise HelperError("Couldn't reach the hub. Check the internet connection and try again.") from None
+        raise HelperError(UNREACHABLE, "net") from None
     if not isinstance(ans, dict):
-        raise HelperError(ERRORS["bad"])
+        raise HelperError(ERRORS["bad"], "http")
     if not ans.get("ok"):
-        raise HelperError(ERRORS.get(str(ans.get("error")), ERRORS["bad"]))
+        w = str(ans.get("error"))
+        raise HelperError(ERRORS.get(w, ERRORS["bad"]), w if w in ERRORS else "http")
     return ans
 
 
@@ -574,10 +652,39 @@ def clean_key_file(src: str, d: object) -> dict:
 
 def _api_base() -> str:
     """api.github.com; tests may point it at this computer (http://127.0.0.1 only) - never anywhere else."""
-    over = os.environ.get("HOMEHUB_HELPER_GITHUB_API", "")
+    over = "" if ADMIN_MODE else os.environ.get("HOMEHUB_HELPER_GITHUB_API", "")
     if over and re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", over):
         return over
     return GITHUB_API
+
+
+def _admin_tls() -> "ssl.SSLContext":
+    """The admin copy's TLS: the Windows certificate stores read through the API (ssl.enum_certificates), NOT
+    set_default_verify_paths (it would take SSL_CERT_FILE / SSL_CERT_DIR from the user's environment). The standard
+    library can't open the LocalMachine store alone: enum_certificates reads the system stores as this account sees
+    them (LocalMachine + this account's own); noted in docs/rules/projects.md."""
+    import ssl  # noqa: PLC0415
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.verify_mode, ctx.check_hostname = ssl.CERT_REQUIRED, True
+    if hasattr(ssl, "enum_certificates"):
+        for store in ("CA", "ROOT"):
+            for cert, enc, trust in ssl.enum_certificates(store):
+                if enc == "x509_asn" and (trust is True or "1.3.6.1.5.5.7.3.1" in trust):
+                    try:
+                        ctx.load_verify_locations(cadata=cert)
+                    except ssl.SSLError:
+                        pass
+    else:   # not Windows (tests): the platform's default store
+        ctx.load_default_certs()
+    return ctx
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    """urllib for GitHub. The admin copy: NO proxy from the environment (ProxyHandler({})) and its own TLS store."""
+    if ADMIN_MODE:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                           urllib.request.HTTPSHandler(context=_admin_tls()))
+    return urllib.request.build_opener()
 
 
 class GitHubDown(HelperError):
@@ -592,15 +699,15 @@ class GitHubGone(HelperError):
     """A 404: the key file or the whole repo is gone (deleted, made private). A deliberate HOLD."""
 
 
-def _gh_get(path: str, limit: int) -> bytes:
+def _gh_get(path: str, limit: int, accept: str = "application/vnd.github.raw+json") -> bytes:
     """One GET to api.github.com's contents API (raw, no token). GitHubGone for a 404, GitHubDown for a network
     error / 5xx / rate limit, HelperError for any other answer that isn't 200 (a hold too)."""
     req = urllib.request.Request(_api_base() + path, headers={
-        "Accept": "application/vnd.github.raw+json", "User-Agent": "homehub-helper/1",
+        "Accept": accept, "User-Agent": "homehub-helper/1",
         "X-GitHub-Api-Version": "2022-11-28"})
-    what = path.split("/contents/")[-1]
+    what = path.split("/contents/")[-1].split("?")[0]
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with _opener().open(req, timeout=30) as r:
             raw = r.read(limit + 1)
     except urllib.error.HTTPError as e:
         if e.code == 429 or (e.code == 403 and str(e.headers.get("X-RateLimit-Remaining", "")) == "0"):
@@ -893,7 +1000,7 @@ When that helper fails its own --selftest %d times in a row, it puts homehub_hel
 before the last signed update) and leaves "rollback" for the helper to tell the hub ("update failed: rolled back to
 version N"). A self-test that only TIMES OUT never counts as a failure, and with no usable .prev the current helper
 keeps running (this never stops for good)."""
-import os, shutil, subprocess, sys
+import os, shutil, subprocess, sys, time
 
 D = os.path.dirname(os.path.abspath(__file__))
 H = os.path.join(D, "homehub_helper.py")
@@ -924,28 +1031,41 @@ def set_tries(n):
         f.write(str(n))
 
 
-ok = good(H)
-if ok is False:
-    n = tries() + 1
-    if n >= %d and os.path.isfile(PREV) and good(PREV) is True:
-        shutil.copyfile(PREV, H)
+def once(args):
+    ok = good(H)
+    if ok is False:
+        n = tries() + 1
+        if n >= %d and os.path.isfile(PREV) and good(PREV) is True:
+            shutil.copyfile(PREV, H)
+            set_tries(0)
+            with open(FAILED, "w", encoding="utf-8") as f:
+                f.write("rollback")
+            print("The last helper update didn't work on this computer: the previous helper is back (the hub is told).")
+        elif n >= %d:
+            set_tries(n)
+            print("The helper doesn't pass its self-test and there is no previous one to go back to: running it "
+                  "anyway, but it takes no new projects and no updates.", file=sys.stderr)
+            return subprocess.call([sys.executable, H, "--untested"] + args)
+        else:
+            set_tries(n)
+            print("The helper didn't pass its self-test. Run this again; after %d tries the previous helper is put "
+                  "back.", file=sys.stderr)
+            return 1
+    elif ok and tries():
         set_tries(0)
-        with open(FAILED, "w", encoding="utf-8") as f:
-            f.write("rollback")
-        print("The last helper update didn't work on this computer: the previous helper is back (the hub is told).")
-    elif n >= %d:
-        set_tries(n)
-        print("The helper doesn't pass its self-test and there is no previous one to go back to: running it anyway, "
-              "but it takes no new projects and no updates.", file=sys.stderr)
-        sys.exit(subprocess.call([sys.executable, H, "--untested"] + sys.argv[1:]))
-    else:
-        set_tries(n)
-        print("The helper didn't pass its self-test. Run this again; after %d tries the previous helper is put back.",
-              file=sys.stderr)
-        sys.exit(1)
-elif ok and tries():
-    set_tries(0)
-sys.exit(subprocess.call([sys.executable, H] + sys.argv[1:]))
+    return subprocess.call([sys.executable, H] + args)
+
+
+ARGS = sys.argv[1:]
+if ARGS[:1] == ["loop"] and "--once" not in ARGS:
+    # auto-start's heartbeat (T-031): the helper again after a crash (a minute later) or at once when it changed
+    # (exit 75, after a signed update: self-tested first, like every start); 0 = it stopped for good
+    while True:
+        rc = once(ARGS)
+        if rc == 0:
+            sys.exit(0)
+        time.sleep(5 if rc == 75 else 60)
+sys.exit(once(ARGS))
 ''' % (SELFTEST_TRIES, SELFTEST_TRIES, SELFTEST_TRIES, SELFTEST_TRIES)
 
 
@@ -998,7 +1118,7 @@ def apply_update(p: dict, upd: object, trust: dict) -> str:
     with os.fdopen(fd, "wb") as f:
         f.write(data)
     _save_private(p["upd"], {"n": ent["n"], "version": ent["version"], "at": int(time.time())})   # used up now
-    c, so, _ = _run([sys.executable, new, "--selftest"], timeout=120)
+    c, so, _ = _run([sys.executable, *(["-I"] if ADMIN_MODE else []), new, "--selftest"], timeout=120)
     if c != 0 or "selftest ok" not in so:
         os.remove(new)
         return _fail(p, "selftest")
@@ -1038,6 +1158,24 @@ def _dry_round() -> bool:
                 return False
     parser().parse_args(["check"])
     parser().parse_args(["reset-counter"])
+    parser().parse_args(["loop", "--once"])
+    parser().parse_args(["autostart", "--every", "5"])
+    parser().parse_args(["install", "--no-signin"])
+    parser().parse_args(["install", "--vault-dir", "x", "--no-vault"])
+    parser().parse_args(["admin", "--list"])
+    parser().parse_args(["admin-setup", "--approver=o/r", "--keys=a,b"])
+    parser().parse_args(["admin-update"])
+    load_platform(p)
+    if clean_install_list(b'{"v":1,"packages":[{"id":"Git.Git","source":"winget","version":"2.0","admin":false,'
+                          b'"url":"https://git-scm.com/"}]}')["packages"][0]["id"] != "Git.Git":
+        return False
+    try:
+        verify_list_auth({"repo": "org/approve", "base": "0" * 40, "head": "1" * 40, "kind": "list", "n": 1, "t": 1,
+                          "path": PLATFORM_PATH, "list": "0" * 64, "a": a}, sample, {})
+        return False
+    except Refused as e:
+        if e.why != "key":
+            return False
     parser().parse_args(["enrol", "--hub=https://x", "--machine=m", "--approver=o/r", "--keys=a,b"])
     return True
 
@@ -1064,7 +1202,7 @@ def sync(conf: dict, p: dict, quiet: bool = False, hold: bool = False) -> dict:
     update, check each here, save the list, tell the hub the result. Returns {"added", "removed", "refused", "new",
     "update"}. hold (GitHub says the key file is gone, or no key is trusted): the "off" list is still applied (it only
     takes away), but no offer and no update is taken."""
-    out = {"added": [], "removed": [], "refused": [], "new": [], "update": ""}
+    out = {"added": [], "removed": [], "refused": [], "new": [], "update": "", "lists": []}
     trust = _load_json(p["trust"], None)
     try:
         trust = clean_trust(trust)
@@ -1095,6 +1233,7 @@ def sync(conf: dict, p: dict, quiet: bool = False, hold: bool = False) -> dict:
                 "upd": {"v": now_runs["v"], "failed": "untested" if UNTESTED else update_failed(p)}, **_state(lst)}
     ans = send(hub, "/mx/offers", p, fields())
     offers, off, upd = _clean_answer(ans)
+    out["lists"] = ans.get("lists") if isinstance(ans.get("lists"), list) else []   # T-033: checked in take_lists
     for pid in off:
         if lst["projects"].pop(pid, None) is not None:
             out["removed"].append(pid)
@@ -1124,6 +1263,8 @@ def sync(conf: dict, p: dict, quiet: bool = False, hold: bool = False) -> dict:
         _log(p, f"accepted {pid} repo={ent['repo']} n={ent['n']} key={o['a']['id'][:12]}")
     lst["refused"] = dict(sorted(lst["refused"].items(), key=lambda kv: -kv[1]["n"])[:MAX_LIST])
     _save_private(p["list"], lst)
+    if upd is not None and not ADMIN_MODE:
+        _save_private(p["offer_upd"], upd)   # T-033: the admin copy takes it in `admin-update` (checks it all itself)
     if not hold and upd is not None:
         out["update"] = apply_update(p, upd, trust)
         if out["update"] == "installed":
@@ -1262,7 +1403,1138 @@ def pin_approver(p: dict, src: str | None, interactive: bool = True, want: list 
     return new
 
 
+# ---------------------------------------------------------------- T-031: boot health check, heartbeat, auto-start
+HEALTH_KEYS = ("disk", "tailscale", "autostart")   # the hub adds the clock (homehub/machines.py HEALTH_KEYS)
+BEAT_DEFAULT, BEAT_MAX = 5, 60   # heartbeat minutes: at most once a minute, at least once an hour (the hub: the same)
+REPORT_EVERY = 3600              # the full report (gh / ssh / claude) at the loop's start, then once an hour
+RESTART = 75                     # loop's exit code "start me again" (the helper file changed): the launcher does
+STOP_WORDS = ("unknown", "signature", "token")   # the hub's own JSON words it counts against the address: stop
+HOLD_WORDS = ("off", "paused", "time")             # refused but not counted: try again in an hour
+BACKOFF = (15, 60)                                 # minutes: "bad" / a bare HTTP answer waits 15, doubling to 60
+SERVICE = "homehub-helper"       # systemd user unit
+AGENT = "com.homehub.helper"     # launchd LaunchAgent
+TASK = "HomeHub helper"          # Windows scheduled task
+_sleep = time.sleep              # the loop's wait (tests replace it here, never time.sleep itself)
+DISK_MIN = 2 * 10 ** 9           # bytes free in the projects folder's disk; and under 95% used
+
+
+def _gb(n: float) -> str:
+    return f"{n / 1e9:.1f} GB free" if n < 10e9 else f"{n / 1e9:.0f} GB free"
+
+
+def disk_state(folder: str) -> dict:
+    where = folder if folder and os.path.isdir(folder) else os.path.expanduser("~")
+    try:
+        u = shutil.disk_usage(where)
+    except OSError:
+        return {"ok": False, "v": "unknown"}
+    return {"ok": u.free >= DISK_MIN and u.used < 0.95 * u.total, "v": _short(_gb(u.free))}
+
+
+def tailscale_state() -> dict:
+    """Only Tailscale's state word is read (never its addresses or peers)."""
+    ts = _which("tailscale", ("/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                              r"C:\Program Files\Tailscale\tailscale.exe"))
+    if not ts:
+        return {"ok": False, "v": "not installed"}
+    c, so, _ = _run([ts, "status", "--json", "--peers=false"], timeout=15)
+    try:
+        st = json.loads(so).get("BackendState", "") if so.strip() else ""
+    except (ValueError, AttributeError):
+        st = ""
+    words = {"Running": "running", "Stopped": "stopped", "NeedsLogin": "needs sign-in", "NeedsMachineAuth":
+             "needs approval", "Starting": "starting"}
+    return {"ok": st == "Running", "v": words.get(st, "not running")}
+
+
+def _system() -> str:
+    return "windows" if os.name == "nt" else "mac" if sys.platform == "darwin" else "linux"
+
+
+def _unit_path() -> str:
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "systemd", "user",
+                        SERVICE + ".service")
+
+
+def _agent_path() -> str:
+    return os.path.expanduser(f"~/Library/LaunchAgents/{AGENT}.plist")
+
+
+def autostart_state() -> dict:
+    sysname = _system()
+    if sysname == "windows":
+        on = _run(["schtasks", "/Query", "/TN", TASK], timeout=20)[0] == 0
+    else:
+        on = os.path.isfile(_unit_path() if sysname == "linux" else _agent_path())
+    return {"ok": on, "v": "on" if on else "off"}
+
+
+def health(folder: str) -> dict:
+    return {"disk": disk_state(folder), "tailscale": tailscale_state(), "autostart": autostart_state()}
+
+
+def boot_time() -> int:
+    """When this computer last started (seconds, to the minute; 0 = unknown): the hub tells "restarted" from it."""
+    t = 0.0
+    try:
+        if sys.platform.startswith("linux"):
+            with open("/proc/stat", encoding="ascii") as f:
+                t = float(next(x.split()[1] for x in f if x.startswith("btime ")))
+        elif sys.platform == "darwin":
+            m = re.search(r"sec = ([0-9]+)", _run(["sysctl", "-n", "kern.boottime"], timeout=10)[1])
+            t = float(m.group(1)) if m else 0.0
+        elif os.name == "nt":
+            import ctypes
+            k = ctypes.windll.kernel32   # type: ignore[attr-defined]
+            k.GetTickCount64.restype = ctypes.c_uint64
+            t = time.time() - k.GetTickCount64() / 1000.0
+    except (OSError, ValueError, StopIteration, AttributeError):
+        t = 0.0
+    return max(0, int(t // 60 * 60)) if 0 < t < 2 ** 40 else 0
+
+
+def _every(v: object) -> int:
+    try:
+        n = int(str(v).strip()) if v not in (None, "") else BEAT_DEFAULT
+    except ValueError:
+        raise HelperError(f"The heartbeat must be a whole number of minutes from 1 to {BEAT_MAX}.") from None
+    if not 1 <= n <= BEAT_MAX:
+        raise HelperError(f"The heartbeat must be a whole number of minutes from 1 to {BEAT_MAX}.")
+    return n
+
+
+def _loop_log(p: dict, line: str) -> None:
+    """The loop's own short record (loop.log next to the helper; it runs without a window). Kept under 256 KB."""
+    print(line, flush=True)
+    path = os.path.join(p["dir"], "loop.log")
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) > 256 * 1024:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                keep = f.read()[-64 * 1024:]
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(keep)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
+    except OSError:
+        pass
+
+
+def beat_fields(conf: dict, rep: dict, every: int, loop: bool, sha: str | None = None) -> dict:
+    folder = str(conf.get("folder") or "")
+    return {"kind": "check", "machine": conf["machine"], "helper": sha or self_sha(), "report": rep,
+            "health": health(folder), "beat": {"boot": boot_time(), "every": every, "loop": loop}}
+
+
+def loop(a) -> int:
+    """The heartbeat (what auto-start runs, through the launcher). Never takes offers or updates, never runs
+    anything the hub sends. 0 = stopped for good (the hub doesn't know this machine / its key), RESTART = the
+    helper file changed (the launcher self-tests the new one and starts it)."""
+    p = _paths()
+    conf = _conf(p)
+    every = _every(a.every if a.every is not None else conf.get("every"))
+    sha = self_sha()
+    rep, rep_at, said, n, back = None, 0.0, None, 0, 0
+    while True:
+        if self_sha() != sha:
+            _loop_log(p, "The helper file changed: starting it again.")
+            return RESTART
+        if rep is None or time.time() - rep_at > REPORT_EVERY:
+            rep, rep_at = report(str(conf.get("folder") or "")), time.time()
+        wait = every * 60
+        try:
+            send(conf["hub"], "/mx/check", p, beat_fields(conf, rep, every, True, sha))
+            word = "ok"
+        except HelperError as err:
+            word = err.word or "net"
+            if word in STOP_WORDS:
+                _loop_log(p, f"Heartbeat STOPPED: {err} Run the check by hand once it's fixed; auto-start begins "
+                             "again at the next start of this computer.")
+                return 0
+            if word == "slow":
+                wait = max(wait, 15 * 60)
+            elif word in HOLD_WORDS:
+                wait = max(wait, 60 * 60)
+            elif word in ("bad", "http"):
+                back = min(BACKOFF[1], back * 2 if back else BACKOFF[0])
+                wait = max(wait, back * 60)
+            if word != said:
+                _loop_log(p, f"Heartbeat not taken ({word}): {err} Trying again in {wait // 60} min.")
+        if word not in ("bad", "http"):
+            back = 0
+        if word == "ok" and said != "ok":
+            _loop_log(p, f"Heartbeat on: machine '{conf['machine']}' tells the hub every {every} min.")
+        said, n = word, n + 1
+        if a.once:
+            return 0 if word == "ok" else 1
+        _sleep(wait)
+
+
+def _xml(t: str) -> str:
+    return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def _service_cmds(cmds: list) -> bool:
+    """Runs the service manager's FIXED commands (as this user). HOMEHUB_HELPER_NO_SERVICE (tests only): writes the
+    files but runs nothing (prints what it would run)."""
+    if os.environ.get("HOMEHUB_HELPER_NO_SERVICE"):
+        for c in cmds:
+            print("(test: would run) " + " ".join(c))
+        return True
+    ok = True
+    for c in cmds:
+        rc = _run(c, timeout=60)[0]
+        ok = ok and (rc == 0 or c[:2] == ["launchctl", "bootout"])   # bootout of nothing loaded = fine
+    return ok
+
+
+_WIN_USER = re.compile(r"[A-Za-z0-9._ -]{1,64}(\\[A-Za-z0-9._ $-]{1,64})?")
+_WIN_PATH = re.compile(r"[A-Za-z]:\\[^\"%^&|<>!\r\n\t]{1,240}")
+
+
+def admin_task_line(pyw: str, launcher: str, user: str) -> str:
+    """The admin fallback on Windows: one fully explicit schtasks line (no file anyone could have changed). Every
+    value checked and quoted; '' when one can't be carried safely (cmd's % ^ & | < > ! or a quote)."""
+    if not (_WIN_USER.fullmatch(user) and _WIN_PATH.fullmatch(pyw) and _WIN_PATH.fullmatch(launcher)):
+        return ""
+    tr = f'\\"{pyw}\\" \\"{launcher}\\" loop'
+    if len(tr) > 261:   # schtasks /TR's limit
+        return ""
+    return f'schtasks /Create /TN "{TASK}" /SC ONLOGON /RU "{user}" /RL LIMITED /TR "{tr}" /F'
+
+
+def install_autostart(p: dict) -> bool:
+    """The heartbeat loop starts by itself, as THIS user (no admin). A step that needs admin is printed, not done."""
+    write_launcher(p)   # the launcher with the loop (an older set-up has one without)
+    sysname = _system()
+    py = sys.executable
+    if sysname == "linux":
+        path = _unit_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        q = lambda x: '"' + x.replace("%", "%%").replace("$", "$$").replace("\\", "\\\\").replace('"', '\\"') + '"'   # noqa: E731
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("[Unit]\nDescription=HomeHub machine helper: heartbeat to the hub (dials out only)\n"
+                    "Wants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=simple\n"
+                    f"Environment={q('HOMEHUB_HELPER_CONFIG=' + p['dir'])}\nEnvironment=PYTHONUNBUFFERED=1\n"
+                    f"ExecStart={q(py)} {q(p['launch'])} loop\nRestart=on-failure\nRestartSec=60\n\n"
+                    "[Install]\nWantedBy=default.target\n")
+        ok = _service_cmds([["systemctl", "--user", "daemon-reload"],
+                            ["systemctl", "--user", "enable", SERVICE + ".service"],
+                            ["systemctl", "--user", "restart", SERVICE + ".service"]])
+        if not ok:
+            print("systemd didn't take it for this user. Run (no admin needed):\n"
+                  f"  systemctl --user daemon-reload && systemctl --user enable --now {SERVICE}.service")
+        import getpass
+        me = getpass.getuser()
+        linger = _run(["loginctl", "show-user", me, "--property=Linger", "--value"], timeout=10)[1].strip()
+        if linger != "yes":
+            print("So it also starts after a power cut before anyone signs in, run this ONCE (it needs admin; "
+                  f"the helper never does it):\n  sudo loginctl enable-linger {me}")
+        where = path
+    elif sysname == "mac":
+        import plistlib
+        path = _agent_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        out = os.path.join(p["dir"], "loop.out")
+        with open(path, "wb") as f:
+            plistlib.dump({"Label": AGENT, "ProgramArguments": [py, p["launch"], "loop"], "RunAtLoad": True,
+                           "KeepAlive": {"SuccessfulExit": False}, "ThrottleInterval": 60, "ProcessType": "Background",
+                           "EnvironmentVariables": {"HOMEHUB_HELPER_CONFIG": p["dir"]},
+                           "StandardOutPath": out, "StandardErrorPath": out}, f)
+        uid = os.getuid()
+        ok = _service_cmds([["launchctl", "bootout", f"gui/{uid}/{AGENT}"], ["launchctl", "bootstrap", f"gui/{uid}", path]])
+        if not ok:
+            print(f"launchd didn't take it. Run (no admin needed):\n  launchctl bootstrap gui/{uid} '{path}'")
+        print("It starts when you sign in to this Mac. For a start after a power cut with nobody signing in, turn on "
+              "automatic login (System Settings -> Users & Groups; needs admin).")
+        where = path
+    else:
+        pyw = os.path.join(os.path.dirname(py), "pythonw.exe")
+        pyw = pyw if os.path.isfile(pyw) else py
+        user = (os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")).lstrip("\\")
+        where = os.path.join(p["dir"], "autostart-task.xml")
+        xml = ('<?xml version="1.0" encoding="UTF-16"?>\n'
+               '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+               "<RegistrationInfo><Description>HomeHub machine helper: heartbeat to the hub (dials out only)"
+               "</Description></RegistrationInfo>\n"
+               f"<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{_xml(user)}</UserId></LogonTrigger></Triggers>\n"
+               f'<Principals><Principal id="Author"><UserId>{_xml(user)}</UserId><LogonType>InteractiveToken'
+               "</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\n"
+               "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
+               "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
+               "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable>"
+               "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval>"
+               "<Count>999</Count></RestartOnFailure><Enabled>true</Enabled></Settings>\n"
+               f'<Actions Context="Author"><Exec><Command>{_xml(pyw)}</Command><Arguments>"{_xml(p["launch"])}" loop'
+               f"</Arguments><WorkingDirectory>{_xml(p['dir'])}</WorkingDirectory></Exec></Actions>\n</Task>\n")
+        with open(where, "w", encoding="utf-16") as f:
+            f.write(xml)
+        ok = _service_cmds([["schtasks", "/Create", "/TN", TASK, "/XML", where, "/F"], ["schtasks", "/Run", "/TN", TASK]])
+        if not ok:
+            line = admin_task_line(pyw, p["launch"], user)
+            print("Windows didn't make the task for this user. Open a Command Prompt AS ADMINISTRATOR and paste "
+                  "(it names everything itself, no file):\n  " + line if line else
+                  "Windows didn't make the task, and this computer's user name or folders have characters a safe "
+                  "admin line can't carry. Set up auto-start by hand in Task Scheduler (at log on, this user).")
+        print("It starts when you sign in to Windows. For a start after a power cut with nobody signing in, turn on "
+              "automatic sign-in (needs admin).")
+    if ok:
+        print(f"Auto-start is on ({where}): the helper sends the hub a heartbeat every few minutes, and you are "
+              "alerted when this computer goes silent or restarts.")
+    return ok
+
+
+def remove_autostart(p: dict) -> bool:
+    sysname = _system()
+    if sysname == "linux":
+        _service_cmds([["systemctl", "--user", "disable", "--now", SERVICE + ".service"]])
+        path = _unit_path()
+    elif sysname == "mac":
+        _service_cmds([["launchctl", "bootout", f"gui/{os.getuid()}/{AGENT}"]])
+        path = _agent_path()
+    else:
+        _service_cmds([["schtasks", "/End", "/TN", TASK], ["schtasks", "/Delete", "/TN", TASK, "/F"]])
+        path = os.path.join(p["dir"], "autostart-task.xml")
+    if os.path.isfile(path):
+        os.remove(path)
+    print("Auto-start is off: the helper only runs when you run it (the hub no longer watches this computer).")
+    return True
+
+
+def autostart(a) -> int:
+    """`homehub.py autostart [--every N] [--off]`: at the machine, as this user."""
+    p = _paths()
+    conf = _conf(p)
+    if a.off:
+        remove_autostart(p)
+    else:
+        conf["every"] = _every(a.every if a.every is not None else conf.get("every"))
+        with open(p["conf"], "w", encoding="utf-8") as f:
+            json.dump(conf, f)
+        if not install_autostart(p):
+            return 1
+    try:   # the machine's row shows it at once (a check by hand: no offers, no updates here)
+        send(conf["hub"], "/mx/check", p, beat_fields(conf, report(str(conf.get("folder") or "")),
+                                                      _every(conf.get("every")), False))
+    except HelperError as err:
+        print(f"(Couldn't tell the hub now: {err} It hears it at the next heartbeat or check.)")
+    return 0
+
+
 # ---------------------------------------------------------------- what the owner sees here
+# ---------------------------------------------------------------- T-033: the platform install list + the installer
+# The PLATFORM install list (what every computer needs: Tailscale, Python, Git, Claude Code) lives in the owner's
+# APPROVAL repo on GitHub at platform/install-list.json (public, so the review page can show it; the hub's write token
+# can never reach that organization). The PM prepares it in HomeHub (assets/approve-page/platform/), the owner uploads
+# it, reviews the change on his approval page and authorizes it with his passkey (review.js kind "list"); the hub only
+# RELAYS that authorization. This file takes a list only when (1) a PINNED approval key signed exactly
+# (repo, base, head, kind, n, t), user verified, on the approval page's website; (2) its base is the head this computer
+# last took for that list (a CHAIN: nothing skipped or replayed; the first one sets the start), n is newer and t within
+# a day; (3) GitHub says head is on the repository's default branch; (4) the list it installs is the file at exactly
+# head. Package names and versions come only from that file, never from the hub; the commands are this file's own.
+# No time window for lists (fix round): a computer that holds a list takes the next link of its chain whenever it
+# comes; a NEW computer takes the relayed authorization only when its head is the newest commit touching the list on
+# the default branch (else: "authorize the current list").
+# Per-user installs here; a package marked admin waits until the owner runs the ADMIN COPY of this file
+# (C:\ProgramData\HomeHub\homehub.py, admin-only, see ADMIN_MODE) in an admin session (SSH via Tailscale): it keeps
+# its OWN pinned keys + list state, re-checks the signed authorization itself, calls winget by its absolute system path,
+# shows what waits and runs it only on a typed yes. UAC prompts are the owner's to click; no password is ever asked
+# or read.
+LIST_NAME = "install-list.json"
+PLATFORM_PATH = "platform/" + LIST_NAME
+REVIEW_CTX = "homehub-review-v2"   # v2: the list's path + the SHA-256 of its bytes at head are signed too
+MAX_INSTALL_LIST = 256 * 1024
+MAX_PACKAGES = 500
+LIST_SOURCES = ("winget", "pip", "pipx", "npm", "apt", "brew", "scoop", "choco", "other")
+SOURCES_HERE = {"windows": ("winget",), "linux": (), "mac": ()}   # what this installer can install on each system
+INSTALL_WORDS = ("ok", "newer", "installed", "missing", "old", "admin", "failed", "signin")
+GOOD_WORDS = ("ok", "newer", "installed")
+LIST_REFUSE = ("shape", "repo", "path", "key", "binding", "origin", "uv", "signature", "old", "chain", "branch",
+               "current", "nolist", "list", "content", "github")
+MAX_REPORT_ITEMS = 60
+INSTALL_TIMEOUT = 1800
+_PKG_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+@/-]{0,99}")
+_PKG_VER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~:-]{0,39}")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,100}")
+_HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62})(?:\.[a-z0-9](?:[a-z0-9-]{0,62}))+")
+WINGET_COMMON = ["--exact", "--silent", "--accept-package-agreements", "--accept-source-agreements",
+                 "--disable-interactivity", "--source", "winget"]
+# the sign-ins this installer opens, by winget id (lower case): (name, how to tell it is signed in, which command)
+SIGNINS = {"tailscale.tailscale": "Tailscale", "git.git": "GitHub (for Git)", "anthropic.claudecode": "Claude Code"}
+
+
+def review_challenge(repo: str, base: str, head: str, kind: str, n: int, t: int, path: str, sha: str) -> bytes:
+    """The 32 bytes the approval passkey signs after a review (review.js + homehub/machines.py: exactly the same):
+    v2 adds the list file's path and the SHA-256 of its bytes at head (the computer installs exactly those bytes)."""
+    body = json.dumps({"base": base, "head": head, "kind": kind, "list": sha, "n": n, "path": path, "repo": repo,
+                       "t": t}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256((REVIEW_CTX + "\n" + body).encode()).digest()
+
+
+def _url_ok(u: object) -> bool:
+    """An official page: https, plain ASCII host (no xn-- punycode: it could imitate another website), no user:password."""
+    if not isinstance(u, str) or not 8 < len(u) <= 300 or not u.isascii() or any(c.isspace() or ord(c) < 32 for c in u):
+        return False
+    try:
+        pr = urllib.parse.urlsplit(u)
+        port = pr.port
+    except ValueError:
+        return False
+    host = pr.hostname or ""
+    return pr.scheme == "https" and not pr.username and not pr.password and port in (None, 443) \
+        and bool(_HOST.fullmatch(host)) and not any(x.startswith("xn--") for x in host.split("."))
+
+
+def clean_install_list(raw: bytes) -> dict:
+    """install-list.json (schema v1, docs/rules/projects.md "Install lists") -> {"v": 1, "packages": [...]};
+    ValueError for anything else: exactly these fields, ASCII ids, exact versions (never "latest"), https official
+    pages, <= 500 packages, source + id once."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_INSTALL_LIST:
+        raise ValueError("size")
+    d = _client(bytes(raw))
+    if set(d) != {"v", "packages"} or d["v"] != 1 or isinstance(d["v"], bool) or not isinstance(d["packages"], list) \
+            or len(d["packages"]) > MAX_PACKAGES:
+        raise ValueError("list")
+    out, seen = [], set()
+    for x in d["packages"]:
+        if not isinstance(x, dict) or set(x) != {"id", "source", "version", "admin", "url"}:
+            raise ValueError("package")
+        pid, src, ver, adm, url = x["id"], x["source"], x["version"], x["admin"], x["url"]
+        if not isinstance(pid, str) or not _PKG_ID.fullmatch(pid) or "xn--" in pid.lower() or src not in LIST_SOURCES \
+                or not isinstance(ver, str) or not _PKG_VER.fullmatch(ver) or ver.lower() == "latest" \
+                or not isinstance(adm, bool) or not _url_ok(url):
+            raise ValueError("package")
+        k = (src, pid.lower())
+        if k in seen:
+            raise ValueError("twice")
+        seen.add(k)
+        out.append({"id": pid, "source": src, "version": ver, "admin": adm, "url": url})
+    return {"v": 1, "packages": out}
+
+
+def verify_list_auth(rv: object, trust: dict, state: dict) -> dict:
+    """One list authorization the hub relays -> {repo, base, head, n, t}, or Refused(why). The PLATFORM list only from
+    the approval repo this computer pinned; a pinned key signed it (user verified, the approval page's website); n
+    newer than the one taken here; and the CHAIN: base == the head this computer took last. No time window (a list is
+    not an approval: the chain + n stop a replay). A FIRST list (no state) is checked further in take_lists: its head
+    must be the newest commit of the list on the default branch."""
+    if not isinstance(rv, dict) or set(rv) != {"repo", "base", "head", "kind", "n", "t", "path", "list", "a"}:
+        raise Refused("shape")
+    repo, base, head, kind, n, t = rv["repo"], rv["base"], rv["head"], rv["kind"], rv["n"], rv["t"]
+    path, sha = rv["path"], rv["list"]
+    if kind != "list" or not repo_ok(repo) or not isinstance(base, str) or not _COMMIT.fullmatch(base) \
+            or not isinstance(head, str) or not _COMMIT.fullmatch(head) or base == head \
+            or not _int(n, 2 ** 53) or not _int(t, 2 ** 40) or not isinstance(path, str) or len(path) > 1100 \
+            or not isinstance(sha, str) or not _HEX64.fullmatch(sha):
+        raise Refused("shape")
+    if repo.lower() != str(trust.get("src", "")).lower():
+        raise Refused("repo")
+    if path != PLATFORM_PATH:
+        raise Refused("path")
+    _answer_ok(rv["a"], trust, review_challenge(repo, base, head, kind, n, t, path, sha))
+    if state and n <= int(state.get("n", 0)):
+        raise Refused("old")
+    if state and base != state.get("head"):
+        raise Refused("chain")
+    return {"repo": repo, "base": base, "head": head, "n": n, "t": t, "list": sha}
+
+
+def _gh_json(path: str, limit: int) -> object:
+    try:
+        return json.loads(_gh_get(path, limit, accept="application/vnd.github+json").decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise HelperError("GitHub's answer wasn't readable.") from None
+
+
+def default_branch(repo: str) -> str:
+    try:
+        info = _gh_json(f"/repos/{repo}", 512 * 1024)
+    except GitHubGone:   # the repo isn't public any more
+        raise HelperError("GitHub doesn't show that repository.") from None
+    br = info.get("default_branch") if isinstance(info, dict) else None
+    if not isinstance(br, str) or not _BRANCH.fullmatch(br) or ".." in br:
+        raise HelperError("GitHub didn't name the repository's main branch.")
+    return br
+
+
+def on_default_branch(repo: str, head: str, br: str | None = None) -> bool:
+    """The same check as the review page: head must be ON the repository's default branch (compare
+    <default branch>...head says behind or identical). GitHubDown / HelperError when GitHub can't say."""
+    br = br or default_branch(repo)
+    try:
+        cmp_ = _gh_json(f"/repos/{repo}/compare/{urllib.parse.quote(br, safe='/')}...{head}?per_page=1",
+                        4 * 1024 * 1024)
+    except GitHubGone:   # GitHub doesn't know that version (yet)
+        raise HelperError("GitHub doesn't show that version of the repository.") from None
+    return isinstance(cmp_, dict) and cmp_.get("status") in ("behind", "identical")
+
+
+def newest_list_commit(repo: str, br: str, path: str = PLATFORM_PATH) -> tuple:
+    """(the newest commit touching the list on the default branch, its parent or '') - for a computer's FIRST list."""
+    try:
+        rows = _gh_json(f"/repos/{repo}/commits?path={urllib.parse.quote(path, safe='/')}"
+                        f"&sha={urllib.parse.quote(br, safe='/')}&per_page=1", 512 * 1024)
+    except GitHubGone:
+        raise HelperError("GitHub doesn't show that repository.") from None
+    top = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+    sha = top.get("sha")
+    if not isinstance(sha, str) or not _COMMIT.fullmatch(sha):
+        raise GitHubGone(f"no {path} on the main branch")
+    par = top.get("parents") if isinstance(top.get("parents"), list) else []
+    psha = par[0].get("sha") if par and isinstance(par[0], dict) else ""
+    return sha, psha if isinstance(psha, str) and _COMMIT.fullmatch(psha) else ""
+
+
+def fetch_install_list(repo: str, head: str, path: str = PLATFORM_PATH) -> tuple:
+    """(the list, sha256 of its bytes): the file at EXACTLY that commit (contents API, ?ref=head, raw, no token)."""
+    raw = _gh_get(f"/repos/{repo}/contents/{path}?ref={head}", MAX_INSTALL_LIST)
+    return clean_install_list(raw), hashlib.sha256(raw).hexdigest()
+
+
+def load_platform(p: dict) -> dict:
+    """The platform list this computer took ({} = none yet): {repo, base, head, n, t, sha, list, at}."""
+    d = _load_json(p["platform"], {})
+    try:
+        if not isinstance(d, dict) or not d:
+            return {}
+        if not repo_ok(d.get("repo")) or not _COMMIT.fullmatch(str(d.get("head"))) or not _int(d.get("n"), 2 ** 53) \
+                or not _HEX64.fullmatch(str(d.get("sha"))):
+            return {}
+        if ADMIN_MODE:   # the admin copy: only state for the approval repo it pinned itself
+            src = clean_trust(_load_json(p["trust"], None))["src"]
+            if d["repo"].lower() != src.lower():
+                return {}
+        d["list"] = clean_install_list(json.dumps(d.get("list")).encode())
+        if not isinstance(d.get("auths"), list):
+            d["auths"] = []
+        return d
+    except ValueError:
+        return {}
+
+
+def review_url(src: str, base: str, head: str) -> str:
+    """The approval page's review link for this list change (the owner opens it; nothing here is from the hub)."""
+    org, name = src.split("/", 1)
+    site = "https://" + pages_site(org)
+    page = site + "/" if name.lower() == pages_site(org) else f"{site}/{name}/"
+    return f"{page}#review=1&k=list&r={src}&b={base}&h={head}"
+
+
+def take_lists(p: dict, trust: dict, lists: object, hold: bool = False, now: float | None = None) -> tuple:
+    """The list authorizations the hub relayed -> (the platform state now, [refusal words], [lines to print]). Every
+    check is made here (signature, chain, default branch, the file at head); the hub decides nothing."""
+    st, why, lines = load_platform(p), [], []
+    if hold or not isinstance(lists, list):
+        return st, why, lines
+    cur, late = {}, []
+    cands = [x for x in lists[:MAX_LIST] if isinstance(x, dict) and x.get("kind") == "list"
+             and isinstance(x.get("repo"), str) and x["repo"].lower() == trust["src"].lower()]
+    for rv in sorted(cands, key=lambda x: x["n"] if _int(x.get("n"), 2 ** 53) else 0):
+        if st and rv.get("head") == st.get("head"):
+            continue   # what this computer already has
+        try:
+            a = verify_list_auth(rv, trust, st)
+            try:
+                br = default_branch(a["repo"])
+                if not on_default_branch(a["repo"], a["head"], br):
+                    raise Refused("branch")
+                if not st:   # a NEW computer: only the CURRENT list (no window, so never an old authorization)
+                    cur["sha"], cur["base"] = newest_list_commit(a["repo"], br)
+                    if a["head"] != cur["sha"]:
+                        raise Refused("current")
+                lst, sha = fetch_install_list(a["repo"], a["head"])
+                if sha != a["list"]:   # the bytes at head aren't the ones the owner's passkey signed
+                    raise Refused("content")
+            except GitHubGone:
+                raise Refused("nolist") from None
+            except ValueError:
+                raise Refused("list") from None
+            except HelperError:
+                raise Refused("github") from None
+        except Refused as e:
+            why.append(e.why)
+            if e.why == "chain":
+                lines.append("A newer platform list was authorized, but not from the version this computer has. Review "
+                             "and authorize the change from this computer's version:\n  "
+                             + review_url(trust["src"], st["head"], str(rv.get("head"))))
+            elif e.why == "content":
+                lines.append("The list file at the authorized version isn't the one your passkey signed: NOT taken.")
+            elif e.why == "branch":
+                lines.append("A platform list authorization names a version that isn't on the main branch: NOT taken.")
+            elif e.why == "github":
+                lines.append("GitHub couldn't confirm the new platform list now: it is taken at the next run.")
+            elif e.why == "current":
+                late.append("The authorized platform list isn't the current one on GitHub. Authorize the current list"
+                             + (":\n  " + review_url(trust["src"], cur["base"], cur["sha"]) if cur.get("base") else
+                                " on your approval page.") + "\nthen run this again.")
+            else:
+                lines.append(f"A platform list authorization was REFUSED by this computer ({e.why}).")
+            continue
+        # auths: the signed chain so far (the admin copy re-checks every link with its OWN keys + state)
+        prev = [x for x in (st.get("auths") or []) if isinstance(x, dict)] if st else []
+        st = {**a, "sha": sha, "list": lst, "at": int(time.time()), "auths": (prev + [rv])[-50:]}
+        _save_private(p["platform"], st)
+        _log(p, f"platform list taken repo={a['repo']} head={a['head']} n={a['n']} key={rv['a']['id'][:12]}")
+        lines.append(f"Platform list version {a['head'][:12]} taken (your passkey authorized it).")
+    if not st:
+        lines += late[-1:]   # "authorize the current list": only when nothing was taken
+    return st, why, lines
+
+
+# ---------------------------------------------------------------- what is installed (fixed commands of this file)
+def _ver_key(v: str) -> tuple | None:
+    parts = re.split(r"[._+~:-]", v)
+    return tuple(int(x) for x in parts) if all(x.isdigit() for x in parts) else None
+
+
+def compare_versions(have: str, want: str) -> int | None:
+    """-1 older, 0 the same, 1 newer; None = can't tell (only exact equality counts then)."""
+    if have == want:
+        return 0
+    a, b = _ver_key(have), _ver_key(want)
+    if a is None or b is None:
+        return None
+    n = max(len(a), len(b))
+    a, b = a + (0,) * (n - len(a)), b + (0,) * (n - len(b))
+    return (a > b) - (a < b)
+
+
+def system_winget() -> str:
+    """winget.exe inside its own package folder under Program Files\\WindowsApps (admin-owned), never the per-user
+    alias or anything on PATH; the newest version when there are several. '' = not found."""
+    pf = program_files()
+    if not pf:
+        return ""
+    best, key = "", ()
+    root = os.path.join(pf, "WindowsApps")
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return ""
+    for n in names:
+        m = re.fullmatch(r"Microsoft\.DesktopAppInstaller_([0-9.]{1,40})_(x64|arm64|x86|neutral)__8wekyb3d8bbwe", n)
+        exe = os.path.join(root, n, "winget.exe")
+        if m and os.path.isfile(exe):
+            k = tuple(int(x) for x in m.group(1).split(".") if x.isdigit())
+            if k > key:
+                best, key = exe, k
+    return best
+
+
+def winget_exe() -> str:
+    if ADMIN_MODE:
+        return system_winget()
+    return _which("winget", (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WindowsApps",
+                                          "winget.exe"),))
+
+
+def parse_winget_list(out: str, pid: str) -> str:
+    """The installed version from `winget list --id <id> --exact` ('' = not installed): the word after the id."""
+    for line in out.splitlines():
+        words = line.split("\r")[-1].split()
+        for i, w in enumerate(words[:-1]):
+            if w.lower() == pid.lower() and _PKG_VER.fullmatch(words[i + 1]) and words[i + 1] != "Version":
+                return words[i + 1]
+    return ""
+
+
+def installed_version(pkg: dict) -> str:
+    """'' = not installed (or this installer can't tell for that source)."""
+    if pkg["source"] == "winget":
+        wg = winget_exe()
+        if not wg:
+            return ""
+        c, so, _ = _run([wg, "list", "--id", pkg["id"], "--exact", "--accept-source-agreements",
+                         "--disable-interactivity"], timeout=120)
+        return parse_winget_list(so, pkg["id"]) if c == 0 else ""
+    return ""
+
+
+def install_cmd(pkg: dict, scope: str) -> list:
+    """The ONE command this file runs for a package (no shell; id + version come from the authorized list)."""
+    if pkg["source"] != "winget" or scope not in ("user", "machine"):
+        raise HelperError("Not a package this installer handles.")
+    wg = winget_exe()
+    if not wg:
+        raise HelperError("winget wasn't found" + (" in its system folder." if ADMIN_MODE else "."))
+    return [wg, "install", "--id", pkg["id"], "--version", pkg["version"], "--scope", scope, *WINGET_COMMON]
+
+
+def _run_shown(cmd: list, timeout: int = INSTALL_TIMEOUT) -> int:
+    """A fixed command with its output on the owner's screen (winget's progress; UAC prompts are his)."""
+    try:
+        return subprocess.run(cmd, timeout=timeout, check=False).returncode
+    except (OSError, subprocess.SubprocessError):
+        return 127
+
+
+def refresh_path() -> None:
+    """Windows: take the PATH a new terminal would get (an install just changed it), keeping this run's own."""
+    if os.name != "nt":
+        return
+    try:
+        import winreg  # noqa: PLC0415 - Windows only
+        got = []
+        for root, sub in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                          (winreg.HKEY_CURRENT_USER, "Environment")):
+            try:
+                with winreg.OpenKey(root, sub) as k:
+                    got.append(os.path.expandvars(str(winreg.QueryValueEx(k, "Path")[0])))
+            except OSError:
+                pass
+        parts = []
+        for x in ";".join(got + [os.environ.get("PATH", "")]).split(";"):
+            if x and x not in parts:
+                parts.append(x)
+        os.environ["PATH"] = ";".join(parts)
+    except ImportError:
+        pass
+
+
+def is_admin() -> bool:
+    """This session can install for every user (Windows: an elevated token, e.g. an SSH session of an admin)."""
+    if os.name == "nt":
+        try:
+            import ctypes  # noqa: PLC0415
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except (ImportError, AttributeError, OSError):
+            return False
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def mine(lst: dict, system: str | None = None) -> list:
+    """The list's packages this installer handles on this computer (by source)."""
+    here = SOURCES_HERE.get(system or _system(), ())
+    return [x for x in lst["packages"] if x["source"] in here]
+
+
+def word_for(pkg: dict, have: str) -> str:
+    if not have:
+        return "missing"
+    c = compare_versions(have, pkg["version"])
+    return "ok" if c == 0 else "newer" if c == 1 else "old"
+
+
+def signed_in(pid: str) -> bool | None:
+    """None = no sign-in for this package; else whether it is signed in (only names / states are read)."""
+    k = pid.lower()
+    if k == "tailscale.tailscale":
+        return tailscale_state()["ok"]
+    if k == "git.git":
+        return github_login()["ok"]
+    if k == "anthropic.claudecode":
+        return claude_signed_in()["ok"]
+    return None
+
+
+def signin_cmd(pid: str) -> list:
+    """The fixed command that opens a package's sign-in ([] = none found)."""
+    k = pid.lower()
+    if k == "tailscale.tailscale":
+        ts = _which("tailscale", (r"C:\Program Files\Tailscale\tailscale.exe",))
+        return [ts, "login"] if ts else []
+    if k == "git.git":
+        g = _which("git")
+        return [g, "credential-manager", "github", "login"] if g else []
+    if k == "anthropic.claudecode":
+        c = _which("claude", ("~/.local/bin/claude",))
+        return [c] if c else []
+    return []
+
+
+# ---------------------------------------------------------------- T-034: ONE Bitwarden sign-in for two sign-ins
+# The owner signs in to Bitwarden once (his master password + Bitwarden's own two-step login, typed into `bw` itself,
+# never into this file). Two Login items in his vault folder "HomeHub" hold the secrets in their Password field; each
+# goes into the tool's OWN store: GitHub -> Git Credential Manager (`git credential-manager store`, stdin; skipped
+# without GCM); Tailscale -> a file in the folder onboard.ps1 made, which the ELEVATED step opens once (no links),
+# checks, moves into the admin-only folder and hands to `tailscale up --auth-key=file:<path>`. Then `bw lock`. A
+# secret is never printed, logged, sent to the hub or put on a command line; BW_SESSION lives only in the environment
+# of the `bw` calls (never os.environ). A missing (or odd-looking) item = that tool's normal sign-in. Claude Code is
+# NOT taken from the vault (review HOLD on 398b71e): it keeps its own /login (Remote Control needs that sign-in).
+VAULT_FOLDER = "HomeHub"
+VAULT_ITEMS = {"tailscale": "HomeHub Tailscale", "github": "HomeHub GitHub"}
+VAULT_SHAPES = {"tailscale": re.compile(r"tskey-[A-Za-z0-9-]{10,200}"),
+                "github": re.compile(r"ghp_[A-Za-z0-9]{36,251}|github_pat_[A-Za-z0-9_]{20,251}")}
+VAULT_KEY_FILE = "tailscale.key"   # in the folder onboard.ps1 passes as --vault-dir (Administrators + SYSTEM; he may add / delete)
+_BW_SESSION = re.compile(r"[A-Za-z0-9+/=_-]{20,400}")
+VAULT_STEPS = """Make these once in Bitwarden (web vault or app), in a folder named exactly HomeHub - each a LOGIN item:
+  1. "HomeHub Tailscale": Password = a Tailscale auth key made for THIS computer (admin console -> Settings -> Keys ->
+     Generate auth key: NOT reusable (one-off), a short expiry (1 day), Pre-approved, Tags = your computers' tag,
+     e.g. tag:homehub; it starts with tskey-auth-). Make a new one for the next computer.
+  2. "HomeHub GitHub": Username = your GitHub login, Password = a GitHub token for this computer (GitHub -> Settings ->
+     Developer settings -> Personal access tokens; fine-grained, only the repositories it needs).
+A missing item only means that tool asks you to sign in the normal way. Claude Code: sign in there yourself (/login)."""
+
+
+def bw_exe() -> str:
+    """The Bitwarden CLI for this user (winget's per-user link folder when PATH doesn't have it yet)."""
+    return _which("bw", (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Links", "bw.exe"),))
+
+
+def _bw(bw: str, args: list, session: str = "", prompt: bool = False, timeout: int = 120) -> tuple:
+    """A FIXED bw command. The session key goes ONLY into this call's environment (an inherited BW_SESSION is
+    dropped). prompt = bw asks the owner itself (email, master password, two-step code on HIS console: stdin + stderr
+    are the terminal's); stdout (the session key with --raw / the vault's JSON) comes back here and is never printed."""
+    env = {k: v for k, v in os.environ.items() if k.upper() != "BW_SESSION"}
+    if session:
+        env["BW_SESSION"] = session
+    cmd = [bw, *args] if prompt else [bw, *args, "--nointeraction"]
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=None if prompt else subprocess.DEVNULL,
+                           stdin=None if prompt else subprocess.DEVNULL, env=env, timeout=timeout, check=False)
+        return p.returncode, p.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+
+
+def vault_open(bw: str) -> str:
+    """Sign in (first time) or unlock: bw asks for everything itself. -> the session key, '' = not opened."""
+    c, out = _bw(bw, ["status"])
+    try:
+        status = json.loads(out).get("status", "") if c == 0 else ""
+    except (ValueError, AttributeError):
+        status = ""
+    if status == "unauthenticated":
+        print("Bitwarden asks for your email, master password and its two-step code (typed into Bitwarden, not here).")
+        c, out = _bw(bw, ["login", "--raw"], prompt=True, timeout=600)
+    elif status in ("locked", "unlocked"):
+        print("Bitwarden asks for your master password (typed into Bitwarden, not here).")
+        c, out = _bw(bw, ["unlock", "--raw"], prompt=True, timeout=600)
+    else:
+        return ""
+    key = out.strip()
+    return key if c == 0 and _BW_SESSION.fullmatch(key) else ""
+
+
+def vault_read(bw: str, session: str) -> dict:
+    """{"tailscale"|"github"|"claude": {"secret", "user"}} for each item found ONCE in the folder, in its shape."""
+    _bw(bw, ["sync"], session)   # fresh items; an offline vault still answers from its cache
+    c, out = _bw(bw, ["list", "folders"], session)
+    try:
+        folders = json.loads(out) if c == 0 else []
+        fid = [f["id"] for f in folders if isinstance(f, dict) and f.get("name") == VAULT_FOLDER and isinstance(f.get("id"), str)]
+    except (ValueError, TypeError, KeyError):
+        fid = []
+    if len(fid) != 1:
+        return {}
+    c, out = _bw(bw, ["list", "items", "--folderid", fid[0]], session)
+    try:
+        items = json.loads(out) if c == 0 else []
+    except ValueError:
+        items = []
+    got = {}
+    for k, name in VAULT_ITEMS.items():
+        hits = [x for x in items if isinstance(x, dict) and x.get("name") == name and x.get("type") == 1
+                and isinstance(x.get("login"), dict)]
+        if len(hits) != 1:
+            continue
+        secret, user = str(hits[0]["login"].get("password") or "").strip(), str(hits[0]["login"].get("username") or "").strip()
+        if not VAULT_SHAPES[k].fullmatch(secret) or (k == "github" and not _LOGIN.fullmatch(user)):
+            continue
+        got[k] = {"secret": secret, "user": user if k == "github" else ""}
+    return got
+
+
+def gcm_present() -> bool:
+    """Git Credential Manager is here (Git for Windows brings it)."""
+    c, _, _ = _run(["git", "credential-manager", "--version"], timeout=30, env={"GCM_INTERACTIVE": "never"})
+    return c == 0
+
+
+def apply_github(token: str, login: str) -> bool:
+    """The token straight into Git Credential Manager's own store for https://github.com: `git credential-manager
+    store` with the credential on STDIN (never an argument; no other credential helper - a plain-text `store`, a
+    URL-scoped one - ever sees it). No GCM = not used (GitHub's normal sign-in follows)."""
+    if not gcm_present():
+        print("GitHub: Git Credential Manager isn't here, so the token wasn't used.")
+        return False
+    data = f"protocol=https\nhost=github.com\nusername={login}\npassword={token}\n\n".encode()
+    c, _, _ = _run(["git", "credential-manager", "store"], timeout=60, stdin=data,
+                   env={"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"})
+    del data
+    return c == 0 and bool(github_login()["ok"])
+
+
+def hand_tailscale(key: str, vault_dir: str) -> bool:
+    """The Tailscale auth key into a NEW file in the folder onboard.ps1 made for it (Administrators + SYSTEM; he may
+    only add and delete there): the elevated step opens it once (no links), checks it, deletes it, and gives Tailscale
+    a copy in the admin-only folder (--auth-key=file:), deleted after."""
+    d = os.path.abspath(vault_dir or "")
+    if not vault_dir or not os.path.isdir(d) or os.path.islink(d):
+        return False
+    try:
+        fd = os.open(os.path.join(d, VAULT_KEY_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    except OSError:
+        return False
+    with os.fdopen(fd, "wb") as f:
+        f.write(key.encode("ascii"))
+    return True
+
+
+def use_vault(items: list, interactive: bool, vault_dir: str = "") -> dict:
+    """Two sign-ins from ONE Bitwarden sign-in. -> {"Tailscale"|"GitHub": "from Bitwarden" |
+    "missing"} for each that needed one (words only: the screen; nothing goes to the hub)."""
+    ids = {it["id"].lower(): it for it in items}
+    need = {}
+    ts = ids.get("tailscale.tailscale")
+    if vault_dir and ts and (ts["v"] == "admin" or ts["ok"]) and signed_in(ts["id"]) is not True:
+        need["tailscale"] = "Tailscale"
+    if "git.git" in ids and ids["git.git"]["ok"] and signed_in(ids["git.git"]["id"]) is False:
+        need["github"] = "GitHub"
+    if not need or not interactive:
+        return {}
+    bw = bw_exe()
+    if not bw:
+        print("The Bitwarden CLI isn't installed here, so the sign-ins are the normal ones.")
+        return {}
+    if not _ask(f"Sign in to Bitwarden once for {', '.join(need.values())}? [Y/n] ", "y", False).lower().startswith("y"):
+        return {}
+    session = vault_open(bw)
+    if not session:
+        print("Bitwarden didn't open, so the sign-ins are the normal ones.")
+        return {}
+    try:
+        got = vault_read(bw, session)
+    finally:
+        _bw(bw, ["lock"], session)
+        session = ""
+    words = {}
+    for k, name in need.items():
+        g = got.pop(k, None)
+        done = bool(g) and (hand_tailscale(g["secret"], vault_dir) if k == "tailscale" else
+                            apply_github(g["secret"], g["user"]))
+        words[name] = "from Bitwarden" if done else "missing"
+        g = None
+    got.clear()
+    for name, w in words.items():
+        print(f"  {name}: {w}" + (" (it signs in during the admin step below)" if name == "Tailscale" and w != "missing" else ""))
+    if "missing" in words.values():
+        print(VAULT_STEPS)
+    print("Bitwarden is locked again.")
+    return words
+
+
+def run_install(p: dict, st: dict, interactive: bool, signin: bool = True, system: str | None = None,
+                vault_dir: str = "", vault: bool = True) -> list:
+    """Make this computer match the platform list (per user). -> report items [{id, ok, v}]. Admin items are only
+    QUEUED (admin.json); `homehub.py admin` runs them. T-034: before the sign-ins, ONE Bitwarden sign-in can stand in
+    for them (use_vault); whatever it doesn't cover gets the normal sign-in."""
+    items, queue = [], []
+    for pkg in mine(st["list"], system)[:MAX_REPORT_ITEMS]:
+        w = word_for(pkg, installed_version(pkg))
+        if w in ("missing", "old"):
+            if pkg["admin"]:
+                w = "admin"
+                queue.append({k: pkg[k] for k in ("id", "source", "version", "url")})
+            else:
+                print(f"Installing {pkg['id']} {pkg['version']} for this user ({pkg['url']}) ...")
+                _run_shown(install_cmd(pkg, "user"))
+                refresh_path()
+                w = word_for(pkg, installed_version(pkg))
+                w = "installed" if w in ("ok", "newer") else "failed"
+        items.append({"id": pkg["id"], "ok": w in GOOD_WORDS, "v": w})
+    _save_private(p["admin"], {"repo": st["repo"], "head": st["head"], "items": queue, "at": int(time.time())})
+    words = use_vault(items, signin and interactive and vault, vault_dir) if signin and interactive and vault else {}
+    for it in items:
+        if it["id"].lower() == "tailscale.tailscale" and words.get("Tailscale") == "from Bitwarden":
+            if it["ok"]:   # installed, not signed in yet: the admin step signs it in with the key (no `tailscale login`)
+                it.update(ok=False, v="signin")
+            continue
+        if it["ok"] and signed_in(it["id"]) is False:
+            name = SIGNINS[it["id"].lower()]
+            cmd = signin_cmd(it["id"]) if signin and interactive else []
+            if cmd and _ask(f"Open the {name} sign-in now? [Y/n] ", "y", False).lower().startswith("y"):
+                if it["id"].lower() == "anthropic.claudecode":
+                    print("Claude Code starts: sign in there, then type /exit to come back here.")
+                _run_shown(cmd, timeout=900)
+                refresh_path()
+            if not signed_in(it["id"]):
+                it.update(ok=False, v="signin")
+    return items
+
+
+def show_install(items: list, queue: int) -> None:
+    for it in items:
+        print(("  OK   " if it["ok"] else "  ---  ") + f"{it['id']}: " + {
+            "ok": "the listed version", "newer": "a newer version than listed", "installed": "installed now",
+            "missing": "not installed", "old": "older than listed", "admin": "waits for your admin OK (see below)",
+            "failed": "the install didn't work (see winget's words above)", "signin": "installed, not signed in"}[it["v"]])
+    if queue:
+        print(f"\n{queue} item(s) need admin rights. They run only when you say so, from the admin-only copy of the "
+              "helper, in an admin session (from your phone over SSH via Tailscale):\n  " + admin_line())
+
+
+def install(a) -> int:
+    """`homehub.py install` = "check this computer": take a newer platform list your passkey authorized (relayed by
+    the hub, checked here), install what is missing for this user, queue admin items, open the sign-ins, and send the
+    hub the result (words only). Safe to run again at any time."""
+    p = _paths()
+    conf = _conf(p)
+    if UNTESTED:
+        print("This helper fails its own self-test: it installs nothing (set the computer up again from your approval page).")
+        return 1
+    try:
+        trust = clean_trust(_load_json(p["trust"], None))
+    except ValueError:
+        raise HelperError("No approval key is pinned on this computer yet: run the approver step first.") from None
+    trust, hold, lines = refresh(p, trust)
+    for x in lines:
+        print(x)
+    hold = hold or not trust["pins"] or time.time() - last_ok(p) > FRESH
+    out = sync(conf, p, quiet=True, hold=hold)
+    st, _, lines = take_lists(p, trust, out.get("lists"), hold=hold)
+    for x in lines:
+        print(x)
+    if not st:
+        print("No platform install list is authorized on this computer yet. Upload platform/install-list.json to your "
+              f"approval repository ({trust['src']}), review and authorize it on your approval page, then run this again.")
+        items = []
+    else:
+        print(f"Platform list version {st['head'][:12]} ({len(mine(st['list']))} item(s) for this computer):")
+        items = run_install(p, st, interactive=sys.stdin.isatty() and not a.no_signin, signin=not a.no_signin,
+                            vault_dir=getattr(a, "vault_dir", None) or "", vault=not getattr(a, "no_vault", False))
+        show_install(items, sum(1 for x in items if x["v"] == "admin"))
+    f = beat_fields(conf, report(str(conf.get("folder") or "")), _every(conf.get("every")), False)
+    f["install"] = {"list": st["head"][:12] if st else "", "items": items}
+    try:
+        send(conf["hub"], "/mx/check", p, f)
+    except HelperError as err:
+        if str(err) != ERRORS["bad"]:
+            raise
+        f.pop("install")   # a hub from before T-033: the rest of the check still goes
+        send(conf["hub"], "/mx/check", p, f)
+    print("Sent to the hub (words only).")
+    return 0 if all(x["ok"] for x in items) else 2
+
+
+def user_platform_file() -> str:
+    """The USER helper's platform.json: only a carrier of the signed authorization for the admin copy (untrusted: every
+    check is made again with the admin copy's own keys + state)."""
+    return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "homehub-helper", "platform.json")
+
+
+def _admin_ready() -> str:
+    """'' when this is the admin copy, in an admin session, run by the all-users Python; else why not."""
+    if not ADMIN_MODE:
+        return ("admin items run only from the admin-only copy of the helper, in an admin session:\n  " + admin_line()
+                + "\n(it is put there by the SSH set-up of your onboarding package).")
+    if not is_admin():
+        return ("this session can't install for every user. Run it over SSH (from your phone via Tailscale) as your "
+                "admin account, or in a terminal opened with 'Run as administrator'.")
+    pf = program_files()
+    if not pf or not os.path.normcase(os.path.abspath(sys.executable)).startswith(os.path.normcase(pf) + os.sep):
+        return "run it with the all-users Python under Program Files (never a per-user one):\n  " + admin_line()
+    return ""
+
+
+def admin(a) -> int:
+    """`homehub.py admin` - ONLY the admin copy (C:\\ProgramData\\HomeHub\\homehub.py, admin-only), in an admin
+    session (SSH via Tailscale as his admin account). It takes the signed list authorization the user's helper carries
+    and checks it ALL again with its own pinned keys and its own list state (chain / first = the current list, default
+    branch, the file at exactly head), shows the admin items still missing or older, and runs winget (its absolute
+    system path, scope machine) only on a typed "yes"."""
+    why = _admin_ready()
+    if why:
+        print("Not done: " + why)
+        return 1
+    p = _paths()
+    try:
+        trust = clean_trust(_load_json(p["trust"], None))
+    except ValueError:
+        print("The admin copy has no pinned approval keys: run the SSH set-up of your onboarding package again.")
+        return 1
+    trust, hold, lines = refresh(p, trust)
+    for x in lines:
+        print(x)
+    hold = hold or not trust["pins"] or time.time() - last_ok(p) > FRESH
+    carried = _load_json(user_platform_file(), {})
+    auths = carried.get("auths") if isinstance(carried, dict) and isinstance(carried.get("auths"), list) else []
+    st, _, lines = take_lists(p, trust, auths, hold=hold)
+    for x in lines:
+        print(x)
+    if not st:
+        print("No platform list is authorized for the admin copy: nothing waits. (Run the check as yourself first.)")
+        return 0
+    try:
+        lst, sha = fetch_install_list(st["repo"], st["head"])
+    except (HelperError, ValueError):
+        print("GitHub couldn't give the authorized list again now: nothing was run. Try again later.")
+        return 1
+    if sha != st["sha"] or lst != st["list"]:
+        print("The list on GitHub at the authorized version isn't the one taken: nothing was run.")
+        return 1
+    todo = [x for x in mine(lst) if x["admin"] and word_for(x, installed_version(x)) in ("missing", "old")]
+    if not todo:
+        print("Nothing waits for an admin OK on this computer.")
+        return 0
+    print(f"Waiting for your admin OK (platform list {st['head'][:12]}, authorized with your passkey, checked here):")
+    for x in todo:
+        print(f"  {x['id']} {x['version']} ({x['source']}; {x['url']})")
+    if a.list:
+        return 0
+    if typed('Type "yes" to install these for every user of this computer: ') != "yes":
+        print("Nothing was run.")
+        return 0
+    for x in todo:
+        print(f"Installing {x['id']} {x['version']} for every user ...")
+        _run_shown(install_cmd(x, "machine"))
+    left = [x for x in todo if word_for(x, installed_version(x)) in ("missing", "old")]
+    _log(p, f"admin run: {len(todo) - len(left)} of {len(todo)} installed (list {st['head'][:12]})")
+    for x in todo:
+        print(("  OK   " if x not in left else "  ---  ") + x["id"])
+    print("Run the check again as yourself (not admin) to send the hub the result (the onboarding check line, or "
+          "python \"%APPDATA%\\homehub-helper\\homehub.py\" install).")
+    return 0 if not left else 2
+
+
+def admin_setup(a) -> int:
+    """`homehub.py admin-setup --approver org/repo --keys fp,fp` - run ONCE by the elevated SSH set-up, from the admin
+    copy: pins the approval keys for the admin copy itself (GitHub's approver-key.json must list exactly the keys the
+    approval page printed; the org's name typed here)."""
+    why = _admin_ready()
+    if why:
+        print("Not done: " + why)
+        return 1
+    want = [x for x in str(a.keys or "").split(",") if x]
+    if not repo_ok(a.approver) or len(want) < MIN_FIRST_PINS or not all(_PINFP.fullmatch(x) for x in want):
+        print("Not done: give --approver=<org>/<repo> and the --keys your approval page printed.")
+        return 1
+    try:
+        trust = pin_approver(_paths(), a.approver, interactive=False, want=want)
+    except HelperError as err:
+        print(f"Not done: {err}")
+        return 1
+    return 0 if trust is not None and trust.get("pins") else 1
+
+
+def admin_update(_a) -> int:
+    """`homehub.py admin-update` (the admin copy, admin session): a signed helper update the user's helper received
+    (carried in update_offer.json, untrusted) is checked with the ADMIN copy's own keys and installed into the admin
+    copy (the same rules as for the user's helper: version higher, n newer, a day, the bytes from the approval repo,
+    their SHA-256, its self-test with the all-users Python) - on a typed yes."""
+    why = _admin_ready()
+    if why:
+        print("Not done: " + why)
+        return 1
+    p = _paths()
+    try:
+        trust = clean_trust(_load_json(p["trust"], None))
+    except ValueError:
+        print("The admin copy has no pinned approval keys: run the SSH set-up again.")
+        return 1
+    trust, hold, _ = refresh(p, trust)
+    upd = _load_json(os.path.join(os.path.dirname(user_platform_file()), "update_offer.json"), None)
+    if hold or not isinstance(upd, dict) or not _int(upd.get("version"), 10 ** 6) or upd["version"] <= HELPER_VERSION:
+        print(f"No newer signed helper update for the admin copy (it runs version {HELPER_VERSION}).")
+        return 0
+    if typed(f'Type "yes" to update the admin copy to version {upd["version"]} (checked with your pinned keys): ') != "yes":
+        print("Nothing changed.")
+        return 0
+    got = apply_update(p, upd, trust)
+    print("The admin copy was updated." if got == "installed" else f"The admin copy was NOT updated ({got or 'try later'}).")
+    return 0 if got == "installed" else 1
+
+
 def show(rep: dict) -> bool:
     print("\nThis machine:")
     for k in REPORT_KEYS:
@@ -1276,6 +2548,15 @@ def show(rep: dict) -> bool:
     else:
         print("\nReady.")
     return not miss
+
+
+def show_health(h: dict) -> None:
+    words = {"disk": "Disk space", "tailscale": "Tailscale", "autostart": "Starts by itself"}
+    print("\nHealth check:")
+    for k in HEALTH_KEYS:
+        print(f"  {'OK     ' if h[k]['ok'] else 'LOOK   '} {words[k]}" + (f" ({h[k]['v']})" if h[k]["v"] else ""))
+    if not h["autostart"]["ok"]:
+        print(f"  Turn auto-start on: python3 \"{_paths()['launch']}\" autostart")
 
 
 def typed(prompt: str) -> str:
@@ -1381,6 +2662,14 @@ def enrol(a) -> int:
             sync({"hub": hub, "machine": a.machine, "folder": folder}, p)
         except HelperError as err:
             print(f"(Couldn't fetch approvals now: {err})")
+    if not getattr(a, "no_autostart", False) and _ask("\nStart the helper by itself when this computer starts, so the hub notices "
+                                   "when it goes silent or restarts? [Y/n] ", "y", a.yes).lower() in ("y", "yes"):
+        try:
+            install_autostart(p)
+        except (HelperError, OSError) as err:
+            print(f"Auto-start not set up ({err}). Later: python3 \"{p['launch']}\" autostart")
+    else:
+        print(f"\nNo auto-start. Later: python3 \"{p['launch']}\" autostart")
     print(f"\nTo check again later (and pick up projects you approved): python3 \"{p['launch']}\" check")
     return 0
 
@@ -1401,10 +2690,11 @@ def check(_a) -> int:
     conf = _conf(p)
     folder = str(conf.get("folder") or "")
     rep = report(folder)
-    send(conf["hub"], "/mx/check", p, {"kind": "check", "machine": conf["machine"], "helper": self_sha(),
-                                       "report": rep})
+    f = beat_fields(conf, rep, _every(conf.get("every")), False)
+    send(conf["hub"], "/mx/check", p, f)
     print("Sent to the hub.")
     show(rep)
+    show_health(f["health"])
     print("")
     hold = False
     try:
@@ -1458,7 +2748,7 @@ def reset_counter(_a) -> int:
 
 
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="homehub.py", description="HomeHub machine helper (S5a + S5b).")
+    ap = argparse.ArgumentParser(prog="homehub.py", description="HomeHub machine helper (S5a + S5b + T-031).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("enrol", help="connect this computer to the hub (the set-up line from your approval page)")
     e.add_argument("--hub", required=True)
@@ -1467,10 +2757,28 @@ def parser() -> argparse.ArgumentParser:
     e.add_argument("--approver", default=None, help="your approval page's repository, org/name")
     e.add_argument("--keys", default=None, help="the approval keys' fingerprints your approval page showed (comma)")
     e.add_argument("--yes", action="store_true", help="take the defaults without asking")
+    e.add_argument("--no-autostart", action="store_true", help="don't start the helper by itself")
     sub.add_parser("check", help="send the environment report again and pick up projects you approved")
     ap_ = sub.add_parser("approver", help="pin your approval page's keys from GitHub (asks a typed yes)")
     ap_.add_argument("--repo", default=None, help="org/name of your approval page's repository (default: ask)")
     sub.add_parser("reset-counter", help="start the approval counter again at 0 (asks a typed yes)")
+    au = sub.add_parser("autostart", help="start the heartbeat by itself when this computer starts (this user, no admin)")
+    au.add_argument("--every", default=None, help=f"heartbeat minutes, 1 to {BEAT_MAX} (default {BEAT_DEFAULT})")
+    au.add_argument("--off", action="store_true", help="take auto-start away again")
+    lo = sub.add_parser("loop", help="the heartbeat loop (what auto-start runs)")
+    lo.add_argument("--every", default=None, help=f"heartbeat minutes, 1 to {BEAT_MAX}")
+    lo.add_argument("--once", action="store_true", help="one heartbeat, then stop")
+    ins = sub.add_parser("install", help="check this computer: take the platform list you authorized, install what is "
+                                         "missing for this user, open the sign-ins, tell the hub (safe to run again)")
+    ins.add_argument("--no-signin", action="store_true", help="don't open any sign-in")
+    ins.add_argument("--no-vault", action="store_true", help="don't offer the one Bitwarden sign-in")
+    ins.add_argument("--vault-dir", default=None, help="(onboard.ps1) the admin-only folder for the Tailscale key")
+    ad = sub.add_parser("admin", help="run the admin items that wait (an admin session: SSH via Tailscale; typed yes)")
+    ad.add_argument("--list", action="store_true", help="only show what waits")
+    asu = sub.add_parser("admin-setup", help="(the admin copy, run by the elevated SSH set-up) pin the approval keys")
+    asu.add_argument("--approver", required=True)
+    asu.add_argument("--keys", required=True)
+    sub.add_parser("admin-update", help="(the admin copy) take a signed helper update you approved (typed yes)")
     return ap
 
 
@@ -1483,7 +2791,9 @@ def main(argv: list | None = None) -> int:
         UNTESTED, argv = True, argv[1:]
     a = parser().parse_args(argv)
     try:
-        return {"enrol": enrol, "check": check, "approver": approver, "reset-counter": reset_counter}[a.cmd](a)
+        return {"enrol": enrol, "check": check, "approver": approver, "reset-counter": reset_counter,
+                "autostart": autostart, "loop": loop, "install": install, "admin": admin,
+                "admin-setup": admin_setup, "admin-update": admin_update}[a.cmd](a)
     except HelperError as err:
         print(f"Not done: {err}", file=sys.stderr)
         return 1
