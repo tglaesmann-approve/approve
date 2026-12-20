@@ -101,7 +101,7 @@ import urllib.parse
 import urllib.request
 
 VERSION = 1              # the signed message format (homehub/machines.py)
-HELPER_VERSION = 9       # this file's own version: a signed update must name a HIGHER one (no downgrade)
+HELPER_VERSION = 10      # this file's own version: a signed update must name a HIGHER one (no downgrade)
 HELPER_DATE = "2026-12-20"
 MAX_ANSWER = 256 * 1024   # the hub caps its answers below this (homehub/machines.py MAX_ANSWER)
 NAMESPACE = "homehub-machine"
@@ -1663,7 +1663,8 @@ def beat_fields(conf: dict, rep: dict, every: int, loop: bool, sha: str | None =
 def loop(a) -> int:
     """The heartbeat (what auto-start runs, through the launcher). Never takes offers, never runs anything the hub
     says: between beats it long-polls for the owner's SIGNED actions (T-037), each checked here with the pinned keys,
-    and runs only this file's own code for them. 0 = stopped for good (the hub doesn't know this machine / its key), RESTART = the
+    and runs only this file's own code for them; T-047: the ONE signed helper update the hub hands on there is checked
+    and installed by itself (auto_update: every apply_update rule) and handed on to the admin copy. 0 = stopped for good (the hub doesn't know this machine / its key), RESTART = the
     helper file changed (the launcher self-tests the new one and starts it)."""
     p = _paths()
     conf = _conf(p)
@@ -2800,7 +2801,7 @@ INBOX, OUTBOX = "inbox", "outbox"   # in the admin folder: the user may only ADD
 ADMIN_TICK = 2                  # seconds between the admin copy's looks at its inbox
 MAX_SPOOL = 256 * 1024
 _SPOOL = re.compile(r"a-[0-9]{1,16}-[0-9a-f]{8}\.json")
-_ACT = {"off_until": 0.0, "back": 0, "trust": None, "hold": True, "t_at": 0.0}   # the user loop's own state (memory)
+_ACT = {"off_until": 0.0, "back": 0, "trust": None, "hold": True, "t_at": 0.0, "no_upd": 0.0}   # the user loop's own state (memory)
 
 
 def action_challenge(machines: list, action: str, args: dict, n: int, t: int, exp: int) -> bytes:
@@ -3485,6 +3486,68 @@ def forward_admin(p: dict, st: dict) -> bool:
     return changed
 
 
+# -- T-047 (owner 2026-12-20: "Update the helper" must finish by itself): the hub hands the ONE latest signed helper
+# update on the action long-poll; this copy checks it (apply_update, every T-028 rule) and installs it, and hands it
+# on to the admin copy, which checks it all again with ITS keys. Never an offer, never a command.
+AUTO_RETRY = 15 * 60    # seconds: a try that may work later (GitHub, hold, sha / version while publishing) is repeated
+AUTO_AGAIN = ("hold", "later", "sha", "version")   # everything else is final for that update's n
+
+
+def _auto_path(p: dict) -> str:
+    return os.path.join(p["dir"], "autoupdate.json")
+
+
+def admin_state(p: dict) -> dict | None:
+    """The admin copy's helper version + update word from its outbox (readable by you; untrusted, shape-checked).
+    None = no admin copy here, or one from before T-047."""
+    box = admin_box(OUTBOX)
+    d = _load_json(os.path.join(box, "results.json"), {}) if box else {}
+    if not isinstance(d, dict) or not _int(d.get("v"), 10 ** 6) or d["v"] < 1:
+        return None
+    return {"v": d["v"], "failed": d.get("failed") if d.get("failed") in UPDATE_WORDS else ""}
+
+
+def upd_report(p: dict) -> dict:
+    """What /mx/actions tells the hub about updates: this copy's version + word, and the admin copy's."""
+    st = _load_json(_auto_path(p), {})
+    w = "untested" if UNTESTED else update_failed(p) or ("hold" if st.get("w") == "hold" else "")
+    return {"v": HELPER_VERSION, "failed": w, "admin": admin_state(p)}
+
+
+def auto_update(p: dict, upd: object, now: float | None = None) -> bool:
+    """A signed helper update the hub handed on the long-poll (untrusted until checked). This copy: apply_update with
+    the pinned keys (nothing is relaxed; hold = not now). The admin copy: handed on through its inbox once per update
+    (again every AUTO_RETRY while it still runs an older one, within the update's day); it checks everything itself.
+    -> True = installed here (restart)."""
+    if not isinstance(upd, dict) or not _int(upd.get("n"), 2 ** 53) or not _int(upd.get("version"), 10 ** 6) \
+            or not _int(upd.get("t"), 2 ** 40):
+        return False
+    now = time.time() if now is None else now
+    st = _load_json(_auto_path(p), {})
+    st = st if isinstance(st, dict) else {}
+    before = dict(st)
+    adm = admin_state(p)
+    if ADMIN_DIR and (adm is None or adm["v"] < upd["version"]) and now <= upd["t"] + OFFER_TTL + 600 \
+            and (st.get("an") != upd["n"] or now - float(st.get("aat") or 0) >= AUTO_RETRY):
+        aw = spool_carry(0, {"upd": upd})
+        st.update(an=upd["n"], aat=now, aw=aw or "handed")
+    done = False
+    if upd["version"] > HELPER_VERSION and not (st.get("n") == upd["n"] and (
+            st.get("w") not in AUTO_AGAIN or now - float(st.get("at") or 0) < AUTO_RETRY)):
+        trust, hold = _user_trust(p)
+        if trust is None or hold:
+            w = "hold"
+        else:
+            _save_private(p["offer_upd"], upd)   # also for the admin copy's SSH fallback (admin-update)
+            w = apply_update(p, upd, trust) or "later"
+        st.update(n=upd["n"], at=now, w=w)
+        _loop_log(p, f"Signed helper update to version {upd['version']}: {w}.")
+        done = w == "installed"
+    if st != before:
+        _save_private(_auto_path(p), st)
+    return done
+
+
 def _user_trust(p: dict) -> tuple:
     """(trust, hold) for actions; approver-key.json is asked on GitHub at most hourly (a key dropped there is dropped
     here, as on check)."""
@@ -3565,9 +3628,18 @@ def run_actions(conf: dict, p: dict, acts: object) -> bool:
 
 def _tell(conf: dict, p: dict, st: dict, wait: int, sha: str) -> dict:
     sent = list(st["results"])
-    ans = send(conf["hub"], "/mx/actions", p, {"kind": "actions", "machine": conf["machine"], "helper": sha,
-                                               "last": st["last"], "results": sent, "wait": int(wait)},
-               timeout=POLL + 30)
+    f = {"kind": "actions", "machine": conf["machine"], "helper": sha, "last": st["last"], "results": sent,
+         "wait": int(wait)}
+    if _ACT.get("no_upd", 0.0) <= time.time():   # T-047: a hub from before it says "bad" to this field
+        f["upd"] = upd_report(p)
+    try:
+        ans = send(conf["hub"], "/mx/actions", p, f, timeout=POLL + 30)
+    except HelperError as err:
+        if "upd" not in f or (err.word or "") not in ("bad", "http"):
+            raise
+        _ACT["no_upd"] = time.time() + 3600
+        f = {k: v for k, v in f.items() if k != "upd"}
+        ans = send(conf["hub"], "/mx/actions", p, f, timeout=POLL + 30)
     st2 = load_acts(p)
     st2["results"] = [r for r in st2["results"] if r not in sent]
     save_acts(p, st2)
@@ -3610,6 +3682,12 @@ def wait_actions(conf: dict, p: dict, seconds: float, sha: str) -> bool:
                and x.get("n", x.get("id")) not in st["seen"]]
         if gps or ans.get("grevokes"):
             run_grants(conf, p, gps, ans.get("grevokes"))
+        if isinstance(ans.get("update"), dict) and auto_update(p, ans["update"]):   # T-047: one signed OK is enough
+            try:
+                _tell(conf, p, load_acts(p), 0, sha)
+            except HelperError:
+                pass
+            return True
         if run_actions(conf, p, acts):
             try:
                 _tell(conf, p, load_acts(p), 0, sha)   # the result goes before the restart
@@ -3679,6 +3757,8 @@ def admin_action(p: dict, st: dict, trust: dict | None, hold: bool, carry: objec
     admin_take_update)."""
     if isinstance(carry, dict) and "gp" in carry:
         return admin_grant(p, st, trust, hold, carry)
+    if isinstance(carry, dict) and set(carry) == {"upd"}:   # T-047: a signed update, handed on unattended
+        return admin_auto_update(p, trust, hold, carry["upd"])
     if not isinstance(carry, dict) or not isinstance(carry.get("act"), dict) or not _int(carry["act"].get("n"), 2 ** 53):
         return 0, "shape", False
     act, n = carry["act"], carry["act"]["n"]
@@ -3738,6 +3818,19 @@ def admin_grant(p: dict, st: dict, trust: dict | None, hold: bool, carry: dict) 
     return gid, w, False
 
 
+def admin_auto_update(p: dict, trust: dict | None, hold: bool, upd: object) -> tuple:
+    """T-047: the signed helper update your helper handed on by itself (no action, no typed yes: the owner's passkey
+    signature over {sha, version, t, n} IS the consent). Checked here with THIS copy's own pinned keys and its own
+    update counter - every rule of apply_update (version higher, n newer, 24 h, the bytes from the approval repo with
+    the signed sha + version, self-test with -I, .prev). The result goes to the outbox as v + failed. -> (0, '', restart?)"""
+    if trust is None:
+        return 0, "", False
+    w = admin_take_update(p, trust, upd, hold, ask=False)
+    if w not in ("nothing", "old"):
+        _log(p, f"admin copy: signed helper update handed on ({w})")
+    return 0, "", w == "installed"
+
+
 def _admin_results(p: dict, done: list) -> None:
     """outbox/results.json (your helper reads it and tells the hub; onboarding looks for it): the last result words +
     when this loop last ran (written when there is a result, else once a minute)."""
@@ -3746,14 +3839,15 @@ def _admin_results(p: dict, done: list) -> None:
         return
     path = os.path.join(box, "results.json")
     old = _load_json(path, {})
-    if not done and _int(old.get("at"), 2 ** 40) and time.time() - old["at"] < 60:
+    if not done and _int(old.get("at"), 2 ** 40) and time.time() - old["at"] < 60 \
+            and old.get("v") == HELPER_VERSION and old.get("failed") == update_failed(p):
         return
     res = [r for r in old.get("results") or [] if isinstance(r, dict)] if isinstance(old.get("results"), list) else []
     res = (res + [{"n": n, "part": "admin", "word": w} for n, w in done])[-ACTION_MAX_RESULTS:]
     tmp = path + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"at": int(time.time()), "results": res}, f)
+            json.dump({"at": int(time.time()), "results": res, "v": HELPER_VERSION, "failed": update_failed(p)}, f)
         os.replace(tmp, path)
     except OSError:
         pass

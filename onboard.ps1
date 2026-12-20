@@ -42,6 +42,7 @@ function Clear-TsKey { if ($script:TsKey) { Remove-Item -LiteralPath $script:TsK
 function Fail([string]$t) { Clear-TsKey; Write-Host "Not done: $t" -ForegroundColor Red; exit 1 }
 $AdminName = "HomeHub-helper-admin"   # T-036: the admin folder's own name (the helper's ADMIN_NAME)
 $AdminTask = "HomeHub admin helper"   # T-037: the admin-only Windows task that runs the admin copy
+$UserTask = "HomeHub helper"          # T-031: your own task (the helper's TASK), at sign-in, as you
 
 # every value from the line is checked before use (the line is the owner's, but a mistake must stop here)
 if ($Page -notmatch '^https://[a-z0-9](?:[a-z0-9-]{0,38})\.github\.io/(?:[A-Za-z0-9._-]{1,100}/)?$' -and
@@ -344,7 +345,11 @@ Import-Module ScheduledTasks
 Register-ScheduledTask -TaskName '$AdminTask' -Action `$act -Trigger `$trg -Principal `$who -Settings `$set -Force | Out-Null
 Stop-ScheduledTask -TaskName '$AdminTask' -ErrorAction SilentlyContinue
 Start-ScheduledTask -TaskName '$AdminTask'
-Write-Host "OK: the task '$AdminTask' runs the admin copy (it takes only actions you sign)."
+# T-047: started AND checked (owner 2026-12-20: after onboarding it wasn't running on the Asus)
+Start-Sleep -Seconds 5
+`$ast = [string](Get-ScheduledTask -TaskName '$AdminTask').State
+if (`$ast -eq 'Running') { Write-Host "OK: the task '$AdminTask' is running the admin copy (it takes only actions and helper updates you sign)." }
+else { Write-Host "NOTE: the task '$AdminTask' is `$ast, not running. In this admin window: Start-ScheduledTask -TaskName '$AdminTask'" -ForegroundColor Yellow }
 # 5b. (T-034) Tailscale signs in with the auth key from Bitwarden. The user's file is opened ONCE, never through a
 #     link (FILE_FLAG_OPEN_REPARSE_POINT; a link, a folder, a second hard link or > 512 bytes = not used) and deleted
 #     by that same handle (DELETE_ON_CLOSE); the key must look like one (tskey-...); Tailscale reads it from a copy
@@ -493,5 +498,34 @@ exit 1
 }
 } finally { Clear-TsKey }
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+
+# T-047 (owner 2026-12-20: after onboarding neither task was running on the Asus): BOTH helper tasks are started
+# here and the window says whether each runs. Yours ("HomeHub helper", as you, no admin): made if missing (the helper's
+# own `autostart`), started, checked. The admin one (as SYSTEM) can't be asked from a normal window: its outbox file is
+# written every minute while it runs, so that is what is checked (up to ~75 s).
+Say ""
+$ut = Get-ScheduledTask -TaskName $UserTask -ErrorAction SilentlyContinue
+if (-not $ut) { & $pyExe @pyArgs $Launcher autostart | Out-Null; $ut = Get-ScheduledTask -TaskName $UserTask -ErrorAction SilentlyContinue }
+if ($ut -and [string]$ut.State -ne "Running") {
+  Start-ScheduledTask -TaskName $UserTask -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 3
+  $ut = Get-ScheduledTask -TaskName $UserTask -ErrorAction SilentlyContinue
+}
+if ($ut -and [string]$ut.State -eq "Running") {
+  Say "Running: your helper task '$UserTask' (heartbeat to your hub; it installs helper updates you sign by itself)."
+} else {
+  Say "NOT running: your helper task '$UserTask'. Start it: Start-ScheduledTask -TaskName '$UserTask' (or sign out and in)."
+}
+$res = Join-Path $adminDir "outbox\results.json"
+if (Test-Path -LiteralPath (Join-Path $adminDir "outbox")) {
+  $fresh = $false
+  for ($i = 0; $i -lt 15 -and -not $fresh; $i++) {
+    $it = Get-Item -LiteralPath $res -ErrorAction SilentlyContinue
+    $fresh = [bool]($it -and $it.LastWriteTimeUtc -gt [DateTime]::UtcNow.AddSeconds(-90))
+    if (-not $fresh) { Start-Sleep -Seconds 5 }
+  }
+  if ($fresh) { Say "Running: the admin task '$AdminTask' (it answered within the last minute)." }
+  else { Say "NOT running: the admin task '$AdminTask'. In an ADMIN PowerShell: Start-ScheduledTask -TaskName '$AdminTask'" }
+}
 Say ""
 if ($code -eq 0) { Say "This computer matches your platform list." } else { Say "Some items need a look (see above). Run this line again any time: it only checks and fills gaps." }
