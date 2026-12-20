@@ -205,7 +205,13 @@ if ($offerAdmin) {
       }
       $tk = if ($TsKey -and (Test-Path -LiteralPath $TsKey)) { $TsKey } else { "" }
       $userPy = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
-      if ($kf.Contains("'") -or $hf.Contains("'") -or $tk.Contains("'") -or $userPy.Contains("'")) { Fail "this user's folders have a quote in their names: set it up by hand." }
+      # T-038 review: every path put inside '...' in the elevated script must have a plain shape. Windows PowerShell
+      # also takes the curly quotes (U+2018..U+201B) as quotes, and TEMP / LOCALAPPDATA can be set by anything running
+      # as you, so only drive:\ + letters, digits, space and _ . ~ ( ) - \ pass; anything else = no set-up.
+      $af = Join-Path $env:TEMP ("homehub-admin-" + [guid]::NewGuid() + ".txt")
+      foreach ($pp in @($af, $kf, $hf, $userPy) + @($tk | Where-Object { $_ })) {
+        if ($pp -notmatch '^[A-Za-z]:\\[A-Za-z0-9 _.~()\\-]+\z') { Fail "a folder of this user has unusual characters in its name ($pp): the admin step only takes plain folder names (letters, digits, space, _ . ~ ( ) -). Set it up by hand." }
+      }
       Set-Content -Path $kf -Value $pub -Encoding ascii
       $admin = @"
 `$ErrorActionPreference = 'Stop'
@@ -428,9 +434,34 @@ Done 0
   Done 1
 }
 "@
-      $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($admin))
+      # T-038: the elevated script is ~16k characters; as -EncodedCommand (Base64 of UTF-16) it is over Windows'
+      # 32,767-character command line, so Start-Process threw. It goes into a randomly named file in your temp folder
+      # instead (UTF-8, no BOM); the -EncodedCommand is a tiny STAGER that reads that file ONCE into memory, deletes it,
+      # checks the SHA-256 of THOSE bytes against the hash embedded below (taken from the same in-memory text here) and
+      # runs exactly those bytes from memory ([ScriptBlock]::Create, never the file again: nothing to swap). Called with
+      # & at the stager's top level, the script's own "exit N" (Done) ends powershell.exe with N, so $p.ExitCode works.
+      $utf8 = New-Object System.Text.UTF8Encoding $false
+      $adminBytes = $utf8.GetBytes($admin)
+      $sha = [Security.Cryptography.SHA256]::Create()
+      $adminSha = (-join ($sha.ComputeHash($adminBytes) | ForEach-Object { $_.ToString('x2') }))
+      $sha.Dispose()
+      $stager = @"
+`$ErrorActionPreference = 'Stop'
+`$hhFile = '$af'
+function Hold([int]`$rc) { Write-Host ''; Read-Host 'Press Enter to close this window'; exit `$rc }
+try { `$hhBytes = [IO.File]::ReadAllBytes(`$hhFile) } catch { Write-Host "REFUSED: could not read the set-up file: `$(`$_.Exception.Message)" -ForegroundColor Red; Hold 5 }
+Remove-Item -LiteralPath `$hhFile -Force -ErrorAction SilentlyContinue
+`$hhSha = [Security.Cryptography.SHA256]::Create()
+`$hhHash = (-join (`$hhSha.ComputeHash(`$hhBytes) | ForEach-Object { `$_.ToString('x2') }))
+if (`$hhHash -ne '$adminSha') { Write-Host 'REFUSED: the set-up file changed after it was written (its SHA-256 does not match). Nothing was run.' -ForegroundColor Red; Hold 5 }
+try { `$hhRun = [ScriptBlock]::Create((New-Object System.Text.UTF8Encoding `$false).GetString(`$hhBytes)) } catch { Write-Host "FAILED: the admin script did not parse: `$(`$_.Exception.Message)" -ForegroundColor Red; Hold 6 }
+try { & `$hhRun } catch { Write-Host "FAILED: the admin script stopped: `$(`$_.Exception.Message)" -ForegroundColor Red; Hold 6 }
+exit 1
+"@
+      $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($stager))
       $ps = Join-Path ([Environment]::SystemDirectory) "WindowsPowerShell\v1.0\powershell.exe"
       try {
+        [IO.File]::WriteAllBytes($af, $adminBytes)
         $p = Start-Process -FilePath $ps -Verb RunAs -Wait -PassThru -ArgumentList @("-NoProfile", "-EncodedCommand", $enc)
         if ($p.ExitCode -eq 0) {
           Say "Done: the admin copy and its task are in place; SSH is key only, only on the Tailscale network."
@@ -444,8 +475,15 @@ Done 0
         } elseif ($p.ExitCode -eq 3) {
           Say "The admin copy and its task are in place, but Tailscale isn't up yet, so SSH stays closed. Sign in to"
           Say "Tailscale, then run this line again to open SSH on the Tailscale network."
+        } elseif ($p.ExitCode -eq 5) {
+          Say "NOT set up: the admin window refused the set-up file (it changed or could not be read). Nothing ran as admin."
+        } elseif ($p.ExitCode -eq 6) {
+          Say "NOT set up: the admin script didn't parse / run (the admin window showed the message). Nothing after that ran."
         } else { Say "NOT finished: the admin window named the step that failed. Run this line again after fixing it." }
-      } catch { Say "NOT set up (the Windows prompt was declined)." }
+      } catch {
+        Say "NOT set up: $($_.Exception.Message)"
+        Say "(One possible cause: the Windows admin prompt was declined. Nothing ran as admin.)"
+      } finally { Remove-Item -LiteralPath $af -Force -ErrorAction SilentlyContinue }
     }
   }
   Clear-TsKey

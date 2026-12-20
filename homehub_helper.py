@@ -101,7 +101,7 @@ import urllib.parse
 import urllib.request
 
 VERSION = 1              # the signed message format (homehub/machines.py)
-HELPER_VERSION = 7       # this file's own version: a signed update must name a HIGHER one (no downgrade)
+HELPER_VERSION = 8       # this file's own version: a signed update must name a HIGHER one (no downgrade)
 HELPER_DATE = "2026-12-19"
 MAX_ANSWER = 256 * 1024   # the hub caps its answers below this (homehub/machines.py MAX_ANSWER)
 NAMESPACE = "homehub-machine"
@@ -229,11 +229,35 @@ def _short(s: object, n: int = 40) -> str:
     return _SAFE.sub("", str(s or "")).strip()[:n]
 
 
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
+def _has_console() -> bool:
+    """Windows: this process has a console of its own (a terminal the owner sees); pythonw / a task has none."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        return bool(ctypes.windll.kernel32.GetConsoleWindow())
+    except (OSError, AttributeError, ImportError):
+        return False
+
+
+def _proc(fn, cmd: list, no_hide: bool = False, **kw):
+    """T-039: THE one way this file starts a process (fn = subprocess.run / call / Popen; a test fails on any other).
+    Windows: CREATE_NO_WINDOW (merged with the caller's flags), so the background loop (pythonw) never flashes a console.
+    no_hide = an interactive tool in a FOREGROUND command (bw login / unlock, winget's progress, a sign-in, claude): it
+    keeps the owner's console - and still gets no window when this process has no console (loop, admin-loop)."""
+    if os.name == "nt" and not (no_hide and _has_console()):
+        kw["creationflags"] = kw.get("creationflags", 0) | _NO_WINDOW
+    return fn(cmd, **kw)
+
+
 def _run(cmd: list, timeout: int = 20, env: dict | None = None, stdin: bytes | None = None) -> tuple[int, str, str]:
     """A FIXED command of this file (never one from the hub). (exit code, stdout, stderr); 127 = not found."""
     try:
-        p = subprocess.run(cmd, input=stdin, capture_output=True, timeout=timeout,
-                           env={**os.environ, **(env or {})}, check=False)
+        p = _proc(subprocess.run, cmd, input=stdin, capture_output=True, timeout=timeout,
+                  env={**os.environ, **(env or {})}, check=False)
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         return 127, "", ""
@@ -1072,10 +1096,29 @@ H = os.path.join(D, "homehub_helper.py")
 PREV, TRIES, FAILED = H + ".prev", os.path.join(D, "selftest_tries"), os.path.join(D, "update_failed")
 
 
+def console():
+    """Windows: this launcher has a console the owner sees (False under pythonw / the logon task)."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        return bool(ctypes.windll.kernel32.GetConsoleWindow())
+    except (OSError, AttributeError, ImportError):
+        return False
+
+
+def proc(fn, cmd, show=False, **kw):
+    """T-039: every process this launcher starts: no console window on Windows (none flashes from the loop), except
+    the helper itself when the owner runs this from his own terminal (show and a console here)."""
+    if os.name == "nt" and not (show and console()):
+        kw["creationflags"] = kw.get("creationflags", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return fn(cmd, **kw)
+
+
 def good(path):
     """True / False, or None when it couldn't be told (a timeout: never counted as a failure)."""
     try:
-        r = subprocess.run([sys.executable, path, "--selftest"], capture_output=True, timeout=120, check=False)
+        r = proc(subprocess.run, [sys.executable, path, "--selftest"], capture_output=True, timeout=120, check=False)
     except subprocess.TimeoutExpired:
         return None
     except (OSError, subprocess.SubprocessError):
@@ -1110,7 +1153,7 @@ def once(args):
             set_tries(n)
             print("The helper doesn't pass its self-test and there is no previous one to go back to: running it "
                   "anyway, but it takes no new projects and no updates.", file=sys.stderr)
-            return subprocess.call([sys.executable, H, "--untested"] + args)
+            return proc(subprocess.call, [sys.executable, H, "--untested"] + args, show=True)
         else:
             set_tries(n)
             print("The helper didn't pass its self-test. Run this again; after %d tries the previous helper is put "
@@ -1118,7 +1161,7 @@ def once(args):
             return 1
     elif ok and tries():
         set_tries(0)
-    return subprocess.call([sys.executable, H] + args)
+    return proc(subprocess.call, [sys.executable, H] + args, show=True)
 
 
 ARGS = sys.argv[1:]
@@ -2149,7 +2192,7 @@ def install_cmd(pkg: dict, scope: str) -> list:
 def _run_shown(cmd: list, timeout: int = INSTALL_TIMEOUT) -> int:
     """A fixed command with its output on the owner's screen (winget's progress; UAC prompts are his)."""
     try:
-        return subprocess.run(cmd, timeout=timeout, check=False).returncode
+        return _proc(subprocess.run, cmd, no_hide=True, timeout=timeout, check=False).returncode
     except (OSError, subprocess.SubprocessError):
         return 127
 
@@ -2274,8 +2317,9 @@ def _bw(bw: str, args: list, session: str = "", prompt: bool = False, timeout: i
         env["BW_SESSION"] = session
     cmd = [bw, *args] if prompt else [bw, *args, "--nointeraction"]
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=None if prompt else subprocess.DEVNULL,
-                           stdin=None if prompt else subprocess.DEVNULL, env=env, timeout=timeout, check=False)
+        p = _proc(subprocess.run, cmd, no_hide=prompt, stdout=subprocess.PIPE,
+                  stderr=None if prompt else subprocess.DEVNULL,
+                  stdin=None if prompt else subprocess.DEVNULL, env=env, timeout=timeout, check=False)
         return p.returncode, p.stdout.decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         return 127, ""
@@ -2854,8 +2898,8 @@ def nord_start_app() -> bool:
     if not exe:
         return False
     try:
-        subprocess.Popen([exe], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         close_fds=True, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+        _proc(subprocess.Popen, [exe], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+              close_fds=True, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
         return True
     except OSError:
         return False
@@ -3372,7 +3416,7 @@ def admin_service(_a) -> int:
             continue
         fails = 0
         try:
-            rc = subprocess.call([sys.executable, "-I", me, "admin-loop"])
+            rc = _proc(subprocess.call, [sys.executable, "-I", me, "admin-loop"])
         except OSError:
             rc = 1
         if rc == 0:
