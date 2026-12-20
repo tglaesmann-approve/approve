@@ -23,6 +23,10 @@
   "use strict";
   var CTX = "homehub-approve-v2";
   var UCTX = "homehub-helper-v1";
+  var XCTX = "homehub-action-v1";   // T-037: a signed action (homehub/machines.py + the helper: the same bytes)
+  // the FIXED menu: action -> its arguments (whole numbers, [low, high]); a new action only comes with a helper update
+  var ACTIONS = { "nord-pause": { minutes: [5, 240] }, "nord-resume": {}, "install-list": {}, "helper-update": {},
+    "helper-restart": {} };
   var HELPER = "homehub_helper.py";
   var ONBOARD = "onboard.ps1";   // T-033: the Windows onboarding package (this repository only, never the hub)
   var TTL = 24 * 3600;
@@ -72,6 +76,10 @@
   function updateChallenge(u) {
     var body = canonical({ n: u.n, sha: u.sha, t: u.t, version: u.version });
     return sha256(enc.encode(UCTX + "\n" + body));
+  }
+  function actionChallenge(x) {
+    var body = canonical({ action: x.action, args: x.args, exp: x.exp, machines: x.machines.slice().sort(), n: x.n, t: x.t });
+    return sha256(enc.encode(XCTX + "\n" + body));
   }
   function hex(buf) {
     var b = new Uint8Array(buf), s = "";
@@ -257,6 +265,62 @@
         go.disabled = false;
         say(bad, e && e.message && e.message.indexOf("approval passkey") >= 0 ? e.message :
             "Not approved (the passkey was cancelled or didn't answer). Nothing was sent.");
+      });
+    });
+  }
+
+  // ---------------------------------------------------------------- 1b. a signed action (T-037)
+  // #act=1&m=<id>[,<id>...]&mn=<names>: the ids and names come from the hub's link (untrusted: shapes checked, names
+  // only shown); the owner picks the action HERE from the fixed menu
+  function askedAction() {
+    var q = new URLSearchParams(String(location.hash || "").replace(/^#/, ""));
+    if (q.get("act") !== "1") { return null; }
+    var ms = String(q.get("m") || "").split(",");
+    if (!ms.length || ms.length > 10 || !ms.every(function (x) { return SHAPES.m.test(x); }) ||
+        new Set(ms).size !== ms.length) { return null; }
+    var mn = String(q.get("mn") || "").replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "").slice(0, 200);
+    return { machines: ms.sort(), mn: mn };
+  }
+
+  function showAction(x, keys) {
+    $("act").hidden = false;
+    $("x-count").textContent = x.machines.length === 1 ? "1 computer" : x.machines.length + " computers";
+    x.machines.forEach(function (id) { var li = document.createElement("li"); li.textContent = id; $("x-m").appendChild(li); });
+    $("x-mn").textContent = x.mn || "(none)";
+    var sel = $("x-action"), box = $("x-min-box"), bad = $("x-bad"), go = $("x-go");
+    var shown = function () { box.hidden = sel.value !== "nord-pause"; };
+    sel.addEventListener("change", shown);
+    shown();
+    if (!keys) {
+      say(bad, "approver-key.json isn't in this repository yet (or isn't right): make the approval passkeys first.");
+      go.disabled = true;
+      return;
+    }
+    go.addEventListener("click", function () {
+      say(bad, "");
+      var action = sel.value;
+      if (!Object.prototype.hasOwnProperty.call(ACTIONS, action)) { say(bad, "Pick an action from the list."); return; }
+      var args = {};
+      if (action === "nord-pause") {
+        var mins = Number($("x-min").value);
+        var lim = ACTIONS[action].minutes;
+        if (!Number.isInteger(mins) || mins < lim[0] || mins > lim[1]) { say(bad, "Minutes: a whole number from 5 to 240."); return; }
+        args.minutes = mins;
+      }
+      var valid = Number($("x-valid").value);
+      if ([15, 60, 1440].indexOf(valid) < 0) { valid = 15; }
+      var n = Date.now(), t = Math.floor(n / 1000);
+      var req = { machines: x.machines, action: action, args: args, n: n, t: t, exp: t + valid * 60 };
+      go.disabled = true;
+      actionChallenge(req).then(function (ch) { return assertWith(keys, ch); }).then(function (a) {
+        var answer = { x: 1, machines: req.machines, action: req.action, args: req.args, n: req.n, t: req.t,
+          exp: req.exp, a: a };
+        $("x-done").hidden = false;
+        location.assign(keys.hub + BACK + "#x=" + b64u(enc.encode(JSON.stringify(answer))));
+      }).catch(function (e) {
+        go.disabled = false;
+        say(bad, e && e.message && e.message.indexOf("approval passkey") >= 0 ? e.message :
+            "Not signed (the passkey was cancelled or didn't answer). Nothing was sent.");
       });
     });
   }
@@ -450,8 +514,11 @@
     window.addEventListener("hashchange", function () { location.reload(); });
     Promise.all([loadKeys(), loadHelper(), loadOnboard()]).then(function (got) {
       var keys = got[0], helper = got[1], ob = got[2];
-      var o = asked();
-      if (window.HHReview && window.HHReview.isReview(frag)) {   // T-032: review a change, then authorize it
+      var o = asked(), x = askedAction();
+      if (x) {   // T-037: a signed action from the fixed menu
+        showAction(x, keys);
+        if (!window.PublicKeyCredential) { $("x-go").disabled = true; }
+      } else if (window.HHReview && window.HHReview.isReview(frag)) {   // T-032: review a change, then authorize it
         window.HHReview.start({ keys: keys, helper: helper, SRC: SRC, HELPER: HELPER, canonical: canonical,
           sha256: sha256, hex: hex, enc: enc, b64u: b64u, assertWith: assertWith,
           back: function (f) { backTo(keys, f); }, signUpdate: function (h) { return signUpdate(keys, h); } });

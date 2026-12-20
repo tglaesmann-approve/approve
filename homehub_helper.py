@@ -71,8 +71,14 @@ installed, Claude Code signed in, the projects folder. It never reads or sends a
 GitHub login check only asks `gh` for the login NAME, or SSH for GitHub's greeting; the Claude check only looks
 whether a signed-in account is recorded.
 
+T-037 - signed actions: the owner signs ONE action from this file's FIXED menu (nord-pause, nord-resume, install-list,
+helper-update, helper-restart) on his approval page; the hub only queues and relays it (POST /mx/actions, an outward
+long-poll the loop holds between heartbeats). This file checks it with the pinned keys and runs only its own code; the
+admin part goes to the admin copy (ProgramData\\HomeHub-helper-admin, its own admin-only task "HomeHub admin helper"),
+which checks it again with ITS keys. A paused NordVPN comes back from a local timer, hub or no hub.
+
 The hub answers only "ok" + ids, or a fixed error word this file maps to its own text. The hub never sends a command,
-a package name or a path, and this file never runs anything the hub sends.
+a package name or a path, and this file never runs anything the hub sends - only what the owner signed from the menu.
 """
 
 from __future__ import annotations
@@ -95,7 +101,7 @@ import urllib.parse
 import urllib.request
 
 VERSION = 1              # the signed message format (homehub/machines.py)
-HELPER_VERSION = 6       # this file's own version: a signed update must name a HIGHER one (no downgrade)
+HELPER_VERSION = 7       # this file's own version: a signed update must name a HIGHER one (no downgrade)
 HELPER_DATE = "2026-12-19"
 MAX_ANSWER = 256 * 1024   # the hub caps its answers below this (homehub/machines.py MAX_ANSWER)
 NAMESPACE = "homehub-machine"
@@ -150,9 +156,15 @@ def _known_folder(csidl: int) -> str:
 # T-033 fix round: the ADMIN copy of this file (C:\ProgramData\HomeHub\homehub.py, Administrators + SYSTEM only,
 # put there by the elevated SSH set-up with its SHA-256 checked) is the ONLY thing `admin` runs from. In that copy every
 # path, the GitHub address and the state come from fixed places, never from the user's environment or files.
-ADMIN_DIR = os.path.join(_known_folder(0x23), "HomeHub") if os.name == "nt" else ""   # CSIDL_COMMON_APPDATA
+# T-036: the admin folder has its OWN name (C:\ProgramData\HomeHub was the old Windows hub's data folder); a copy still
+# in the T-033 folder (ADMIN_LEGACY, made by our onboarding: its marker) keeps working until onboarding moves it.
+ADMIN_NAME, ADMIN_LEGACY_NAME = "HomeHub-helper-admin", "HomeHub"
+ADMIN_DIR = os.path.join(_known_folder(0x23), ADMIN_NAME) if os.name == "nt" else ""   # CSIDL_COMMON_APPDATA
+ADMIN_LEGACY = os.path.join(_known_folder(0x23), ADMIN_LEGACY_NAME) if os.name == "nt" else ""
 ADMIN_FILE = "homehub.py"
-ADMIN_MODE = bool(ADMIN_DIR) and os.path.normcase(os.path.dirname(os.path.abspath(__file__))) == os.path.normcase(ADMIN_DIR)
+_HERE = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+ADMIN_MODE = any(bool(x) and _HERE == os.path.normcase(x) for x in (ADMIN_DIR, ADMIN_LEGACY))
+ADMIN_HERE = os.path.dirname(os.path.abspath(__file__)) if ADMIN_MODE else ""
 
 
 def program_files() -> str:
@@ -160,21 +172,34 @@ def program_files() -> str:
 
 
 def admin_python() -> str:
-    """The all-users Python the admin step runs with (installed by the elevated set-up, under Program Files)."""
+    """The all-users Python the admin step runs with (installed by the elevated set-up under Program Files): the
+    newest Python3NN (3.9+) there - T-036: 3.13 when a per-user 3.12 blocked the all-users 3.12."""
     pf = program_files()
-    return os.path.join(pf, "Python312", "python.exe") if pf else ""
+    if not pf:
+        return ""
+    best = (0, "")
+    try:
+        for name in os.listdir(pf):
+            m = re.fullmatch(r"Python3([0-9]{1,2})", name)
+            exe = os.path.join(pf, name, "python.exe")
+            if m and int(m.group(1)) >= 9 and os.path.isfile(exe) and int(m.group(1)) > best[0]:
+                best = (int(m.group(1)), exe)
+    except OSError:
+        pass
+    return best[1] or os.path.join(pf, "Python312", "python.exe")
 
 
 def admin_line() -> str:
-    """What the owner types in an admin session (SSH via Tailscale) to OK admin items."""
+    """What the owner types in an admin session (SSH via Tailscale) to OK admin items (the fallback: the normal way
+    is the signed action "install-list", T-037)."""
     py = admin_python() or r"C:\Program Files\Python312\python.exe"
-    copy = (ADMIN_DIR or r"C:\ProgramData\HomeHub") + "\\" + ADMIN_FILE
+    copy = (ADMIN_HERE or ADMIN_DIR or "C:\\ProgramData\\" + ADMIN_NAME) + "\\" + ADMIN_FILE
     return '"' + py + '" -I "' + copy + '" admin'
 
 
 def config_dir() -> str:
     if ADMIN_MODE:   # the admin copy keeps its own trust + list state next to itself (admin-only)
-        return ADMIN_DIR
+        return ADMIN_HERE or ADMIN_DIR
     over = os.environ.get("HOMEHUB_HELPER_CONFIG")
     if over:
         return os.path.abspath(over)
@@ -238,6 +263,46 @@ def check_folder(path: str) -> str:
     if not name or name in (".", "..") or len(name) > 60 or not re.fullmatch(r"[A-Za-z0-9._ -]+", name):
         raise HelperError("Pick a projects folder whose name has only letters, digits, spaces, . _ or -.")
     return p
+
+
+def browse_folder(start: str) -> str:
+    """b = browse (T-036): the system's own folder picker (tkinter, part of Python's standard installer); '' when it
+    can't be shown (no window system, no tkinter) or nothing was picked."""
+    try:
+        import tkinter  # noqa: PLC0415
+        from tkinter import filedialog  # noqa: PLC0415
+        root = tkinter.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        got = filedialog.askdirectory(initialdir=start if os.path.isdir(start) else os.path.expanduser("~"),
+                                      title="Pick the folder your projects live in", mustexist=False)
+        root.destroy()
+        return str(got or "")
+    except Exception:  # noqa: BLE001 - any failure = say so and ask again
+        return ""
+
+
+def ask_folder(default: str, yes: bool) -> str:
+    """The projects folder, asked in plain words with the FULL path shown (T-036): y = keep it, a path = that one,
+    b = browse."""
+    full = os.path.abspath(os.path.expanduser(default))
+    if yes:
+        return full
+    while True:
+        a = _ask(f"Keep your projects in {full}?\n  y = yes, use this folder / type another folder's full path / "
+                 "b = browse for one\nYour choice [y]: ", "y", False).strip()
+        if a.lower() in ("y", "yes"):
+            return full
+        if a.lower() in ("b", "browse"):
+            got = browse_folder(full)
+            if not got:
+                print("The folder picker couldn't open here (or nothing was picked): type the folder's full path.")
+                continue
+            a = got
+        if a.lower() in ("n", "no"):
+            print("Type the full path of the folder you want (for example D:\\Projects), or b to browse.")
+            continue
+        return os.path.abspath(os.path.expanduser(a))
 
 
 def report(folder: str) -> dict:
@@ -335,14 +400,14 @@ def _hub_url(hub: str) -> str:
     return f"{u.scheme}://{u.netloc}"
 
 
-def send(hub: str, path: str, p: dict, fields: dict) -> dict:
+def send(hub: str, path: str, p: dict, fields: dict, timeout: int = 60) -> dict:
     msg = json.dumps({"v": VERSION, "time": int(time.time()), "nonce": secrets.token_hex(16), **fields},
                      separators=(",", ":"), sort_keys=True).encode()
     body = json.dumps({"msg": base64.b64encode(msg).decode(), "sig": sign(p, msg)}).encode()
     req = urllib.request.Request(_hub_url(hub) + path, data=body, method="POST",
                                  headers={"Content-Type": "application/json", "User-Agent": "homehub-helper/1"})
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             ans = json.loads(r.read(MAX_ANSWER + 1)[:MAX_ANSWER + 1] or b"{}")
     except urllib.error.HTTPError as e:
         try:
@@ -1162,9 +1227,22 @@ def _dry_round() -> bool:
     parser().parse_args(["autostart", "--every", "5"])
     parser().parse_args(["install", "--no-signin"])
     parser().parse_args(["install", "--vault-dir", "x", "--no-vault"])
+    parser().parse_args(["install", "--phone-key-out", "x"])
     parser().parse_args(["admin", "--list"])
     parser().parse_args(["admin-setup", "--approver=o/r", "--keys=a,b"])
     parser().parse_args(["admin-update"])
+    parser().parse_args(["admin-loop", "--once"])
+    parser().parse_args(["admin-service"])
+    parser().parse_args(["admin-setup", "--approver=o/r", "--keys=a,b", "--machine=m"])
+    try:
+        verify_action({"machines": ["m"], "action": "nord-pause", "args": {"minutes": 5}, "n": 1, "t": 1, "exp": 2,
+                       "a": a}, sample, "m", 0)
+        return False
+    except Refused as e:
+        if e.why != "key":
+            return False
+    if len(action_challenge(["m"], "nord-resume", {}, 1, 1, 2)) != 32:
+        return False
     load_platform(p)
     if clean_install_list(b'{"v":1,"packages":[{"id":"Git.Git","source":"winget","version":"2.0","admin":false,'
                           b'"url":"https://git-scm.com/"}]}')["packages"][0]["id"] != "Git.Git":
@@ -1197,7 +1275,7 @@ def selftest() -> int:
 
 
 # ---------------------------------------------------------------- the approved-projects round
-def sync(conf: dict, p: dict, quiet: bool = False, hold: bool = False) -> dict:
+def sync(conf: dict, p: dict, quiet: bool = False, hold: bool = False, take_offers: bool = True) -> dict:
     """The approved-projects round: tell the hub what this machine holds, take its offers / off list / signed helper
     update, check each here, save the list, tell the hub the result. Returns {"added", "removed", "refused", "new",
     "update"}. hold (GitHub says the key file is gone, or no key is trusted): the "off" list is still applied (it only
@@ -1240,7 +1318,8 @@ def sync(conf: dict, p: dict, quiet: bool = False, hold: bool = False) -> dict:
             _log(p, f"removed {pid} (switched off on the hub)")
         lst["refused"].pop(pid, None)
     login, kfp = None, machine_fp(p)
-    for o in [] if hold else sorted(offers, key=lambda o: o.get("n", 0) if isinstance(o, dict) and _int(o.get("n"), 2 ** 53) else 0):
+    # take_offers=False (T-037: the signed action "helper-update" in the loop): only the helper update is taken
+    for o in [] if hold or not take_offers else sorted(offers, key=lambda o: o.get("n", 0) if isinstance(o, dict) and _int(o.get("n"), 2 ** 53) else 0):
         pid = o.get("project") if isinstance(o, dict) and isinstance(o.get("project"), str) \
             and _ID.fullmatch(o.get("project") or "") else None
         if pid and pid in lst["projects"] and lst["projects"][pid].get("n") == o.get("n"):
@@ -1526,14 +1605,18 @@ def beat_fields(conf: dict, rep: dict, every: int, loop: bool, sha: str | None =
 
 
 def loop(a) -> int:
-    """The heartbeat (what auto-start runs, through the launcher). Never takes offers or updates, never runs
-    anything the hub sends. 0 = stopped for good (the hub doesn't know this machine / its key), RESTART = the
+    """The heartbeat (what auto-start runs, through the launcher). Never takes offers, never runs anything the hub
+    says: between beats it long-polls for the owner's SIGNED actions (T-037), each checked here with the pinned keys,
+    and runs only this file's own code for them. 0 = stopped for good (the hub doesn't know this machine / its key), RESTART = the
     helper file changed (the launcher self-tests the new one and starts it)."""
     p = _paths()
     conf = _conf(p)
     every = _every(a.every if a.every is not None else conf.get("every"))
     sha = self_sha()
     rep, rep_at, said, n, back = None, 0.0, None, 0, 0
+    st = load_acts(p)
+    if nord_tick(p, st, admin=False):   # a pause that ended while this computer was off / the helper was stopped
+        save_acts(p, st)
     while True:
         if self_sha() != sha:
             _loop_log(p, "The helper file changed: starting it again.")
@@ -1566,7 +1649,10 @@ def loop(a) -> int:
         said, n = word, n + 1
         if a.once:
             return 0 if word == "ok" else 1
-        _sleep(wait)
+        # T-037: until the next heartbeat, the outward long-poll for the owner's SIGNED actions (checked here)
+        if wait_actions(conf, p, wait, sha):
+            _loop_log(p, "A signed action asked for a restart (or installed a helper update): starting again.")
+            return RESTART
 
 
 def _xml(t: str) -> str:
@@ -2155,6 +2241,8 @@ VAULT_FOLDER = "Project registry"   # T-035: owner 2026-12-19 (he already has a 
 VAULT_ITEMS = {"tailscale": "Project registry Tailscale", "github": "Project registry GitHub"}
 VAULT_SHAPES = {"tailscale": re.compile(r"tskey-[A-Za-z0-9-]{10,200}"),
                 "github": re.compile(r"ghp_[A-Za-z0-9]{36,251}|github_pat_[A-Za-z0-9_]{20,251}")}
+VAULT_PHONE = "Project registry phone SSH key"   # T-036: your phone's SSH PUBLIC key (a note or an SSH key item)
+_SSH_PUB = re.compile(r"(ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/]{60,200}={0,2}( [A-Za-z0-9._@-]{1,64})?")
 VAULT_KEY_FILE = "tailscale.key"   # in the folder onboard.ps1 passes as --vault-dir (Administrators + SYSTEM; he may add / delete)
 _BW_SESSION = re.compile(r"[A-Za-z0-9+/=_-]{20,400}")
 VAULT_STEPS = """Make these ONCE in Bitwarden (web vault or app), in a folder named exactly Project registry - each a LOGIN
@@ -2165,6 +2253,9 @@ item; every computer reuses the same two (nothing new per computer):
   2. "Project registry GitHub": Username = your GitHub login, Password = ONE shared GitHub fine-grained token
      (GitHub -> Settings -> Developer settings -> Personal access tokens -> Fine-grained: Repository access = All
      repositories, Permissions -> Contents = Read and write, an expiry under a year).
+  3. (optional) "Project registry phone SSH key": your PHONE's SSH PUBLIC key (one line, ssh-ed25519 ...) - a Secure
+     note with just that line, or Bitwarden's SSH key item (only its public key is read). Never a private key.
+Names are matched ignoring upper / lower case and spaces.
 A missing item only means that tool asks you to sign in the normal way. Claude Code: sign in there yourself (/login).
 (Next: just-in-time access replaces the shared GitHub token.)"""
 
@@ -2209,32 +2300,60 @@ def vault_open(bw: str) -> str:
     return key if c == 0 and _BW_SESSION.fullmatch(key) else ""
 
 
-def vault_read(bw: str, session: str) -> dict:
-    """{"tailscale"|"github"|"claude": {"secret", "user"}} for each item found ONCE in the folder, in its shape."""
+def _vnorm(name: object) -> str:
+    """T-036: names match ignoring upper / lower case and spaces ("project registry github " == "Project registry GitHub")."""
+    return "".join(str(name or "").split()).lower()
+
+
+def vault_read(bw: str, session: str, phone: bool = False) -> dict:
+    """{"tailscale"|"github": {"secret", "user"}, "phone": {"secret": the public key line, "user": ""}} for each item
+    found ONCE in the folder, in its shape, + "missing": [plain words naming what wasn't found or wasn't right]."""
     _bw(bw, ["sync"], session)   # fresh items; an offline vault still answers from its cache
     c, out = _bw(bw, ["list", "folders"], session)
     try:
         folders = json.loads(out) if c == 0 else []
-        fid = [f["id"] for f in folders if isinstance(f, dict) and f.get("name") == VAULT_FOLDER and isinstance(f.get("id"), str)]
+        fid = [f["id"] for f in folders if isinstance(f, dict) and _vnorm(f.get("name")) == _vnorm(VAULT_FOLDER)
+               and isinstance(f.get("id"), str)]
     except (ValueError, TypeError, KeyError):
         fid = []
     if len(fid) != 1:
-        return {}
+        return {"missing": [f'the folder "{VAULT_FOLDER}"' + (" (there are two of that name: keep one)" if fid else "")]}
     c, out = _bw(bw, ["list", "items", "--folderid", fid[0]], session)
     try:
         items = json.loads(out) if c == 0 else []
     except ValueError:
         items = []
-    got = {}
+    items = [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+    got, missing = {}, []
     for k, name in VAULT_ITEMS.items():
-        hits = [x for x in items if isinstance(x, dict) and x.get("name") == name and x.get("type") == 1
-                and isinstance(x.get("login"), dict)]
+        same = [x for x in items if _vnorm(x.get("name")) == _vnorm(name)]
+        hits = [x for x in same if x.get("type") == 1 and isinstance(x.get("login"), dict)]
         if len(hits) != 1:
+            missing.append(f'the login item "{name}"' + (" (there are two of that name: keep one)" if len(hits) > 1 else
+                                                          " (it isn't a Login item)" if same else ""))
             continue
         secret, user = str(hits[0]["login"].get("password") or "").strip(), str(hits[0]["login"].get("username") or "").strip()
         if not VAULT_SHAPES[k].fullmatch(secret) or (k == "github" and not _LOGIN.fullmatch(user)):
+            missing.append(f'the login item "{name}" (its ' + ("Password isn't a Tailscale auth key, tskey-...)" if k ==
+                           "tailscale" else "Username isn't a GitHub login or its Password isn't a GitHub token)"))
             continue
         got[k] = {"secret": secret, "user": user if k == "github" else ""}
+    if phone:
+        hits = [x for x in items if _vnorm(x.get("name")) == _vnorm(VAULT_PHONE)]
+        line = ""
+        if len(hits) == 1:
+            h = hits[0]
+            if h.get("type") == 5 and isinstance(h.get("sshKey"), dict):   # Bitwarden's SSH key item: its PUBLIC key only
+                line = str(h["sshKey"].get("publicKey") or "")
+            elif h.get("type") == 2:   # a secure note holding just the line
+                line = str(h.get("notes") or "")
+            line = " ".join(line.split())
+        if _SSH_PUB.fullmatch(line):
+            got["phone"] = {"secret": line, "user": ""}
+        else:
+            missing.append(f'the item "{VAULT_PHONE}"' + (" (it doesn't hold one SSH public key line)" if hits else ""))
+    if missing:
+        got["missing"] = missing
     return got
 
 
@@ -2274,7 +2393,20 @@ def hand_tailscale(key: str, vault_dir: str) -> bool:
     return True
 
 
-def use_vault(items: list, interactive: bool, vault_dir: str = "") -> dict:
+def write_phone_key(line: str, path: str) -> bool:
+    """The phone's SSH PUBLIC key line into the file onboard.ps1 named (its temp folder; a public key is no secret):
+    the elevated step checks its shape again and adds it to administrators_authorized_keys."""
+    if not _SSH_PUB.fullmatch(line or "") or not path:
+        return False
+    try:
+        with open(os.path.abspath(path), "w", encoding="ascii") as f:
+            f.write(line + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def use_vault(items: list, interactive: bool, vault_dir: str = "", phone_out: str = "") -> dict:
     """Two sign-ins from ONE Bitwarden sign-in. -> {"Tailscale"|"GitHub": "from Bitwarden" |
     "missing"} for each that needed one (words only: the screen; nothing goes to the hub)."""
     ids = {it["id"].lower(): it for it in items}
@@ -2284,6 +2416,8 @@ def use_vault(items: list, interactive: bool, vault_dir: str = "") -> dict:
         need["tailscale"] = "Tailscale"
     if "git.git" in ids and ids["git.git"]["ok"] and signed_in(ids["git.git"]["id"]) is False:
         need["github"] = "GitHub"
+    if phone_out:   # T-036: the phone's SSH PUBLIC key for the admin step (no pasting)
+        need["phone"] = "your phone's SSH key"
     if not need or not interactive:
         return {}
     bw = bw_exe()
@@ -2297,20 +2431,25 @@ def use_vault(items: list, interactive: bool, vault_dir: str = "") -> dict:
         print("Bitwarden didn't open, so the sign-ins are the normal ones.")
         return {}
     try:
-        got = vault_read(bw, session)
+        got = vault_read(bw, session, phone="phone" in need)
     finally:
         _bw(bw, ["lock"], session)
         session = ""
+    missing = [m for m in got.pop("missing", []) if any(_vnorm(VAULT_ITEMS.get(k, VAULT_PHONE if k == "phone" else ""))
+                                                       in _vnorm(m) for k in need) or "folder" in m]
     words = {}
     for k, name in need.items():
         g = got.pop(k, None)
         done = bool(g) and (hand_tailscale(g["secret"], vault_dir) if k == "tailscale" else
+                            write_phone_key(g["secret"], phone_out) if k == "phone" else
                             apply_github(g["secret"], g["user"]))
         words[name] = "from Bitwarden" if done else "missing"
         g = None
     got.clear()
     for name, w in words.items():
         print(f"  {name}: {w}" + (" (it signs in during the admin step below)" if name == "Tailscale" and w != "missing" else ""))
+    if missing:
+        print("Not found in Bitwarden (names are matched ignoring case and spaces): " + "; ".join(missing) + ".")
     if "missing" in words.values():
         print(VAULT_STEPS)
     print("Bitwarden is locked again.")
@@ -2318,7 +2457,7 @@ def use_vault(items: list, interactive: bool, vault_dir: str = "") -> dict:
 
 
 def run_install(p: dict, st: dict, interactive: bool, signin: bool = True, system: str | None = None,
-                vault_dir: str = "", vault: bool = True) -> list:
+                vault_dir: str = "", vault: bool = True, phone_out: str = "") -> list:
     """Make this computer match the platform list (per user). -> report items [{id, ok, v}]. Admin items are only
     QUEUED (admin.json); `homehub.py admin` runs them. T-034: before the sign-ins, ONE Bitwarden sign-in can stand in
     for them (use_vault); whatever it doesn't cover gets the normal sign-in."""
@@ -2337,7 +2476,8 @@ def run_install(p: dict, st: dict, interactive: bool, signin: bool = True, syste
                 w = "installed" if w in ("ok", "newer") else "failed"
         items.append({"id": pkg["id"], "ok": w in GOOD_WORDS, "v": w})
     _save_private(p["admin"], {"repo": st["repo"], "head": st["head"], "items": queue, "at": int(time.time())})
-    words = use_vault(items, signin and interactive and vault, vault_dir) if signin and interactive and vault else {}
+    words = use_vault(items, signin and interactive and vault, vault_dir, phone_out) \
+        if signin and interactive and vault else {}
     for it in items:
         if it["id"].lower() == "tailscale.tailscale" and words.get("Tailscale") == "from Bitwarden":
             if it["ok"]:   # installed, not signed in yet: the admin step signs it in with the key (no `tailscale login`)
@@ -2384,6 +2524,8 @@ def install(a) -> int:
     for x in lines:
         print(x)
     hold = hold or not trust["pins"] or time.time() - last_ok(p) > FRESH
+    for x in vpn_notes():   # T-036: NordVPN blocks Tailscale / SSH coming in - said plainly
+        print("Note: " + x)
     out = sync(conf, p, quiet=True, hold=hold)
     st, _, lines = take_lists(p, trust, out.get("lists"), hold=hold)
     for x in lines:
@@ -2395,7 +2537,8 @@ def install(a) -> int:
     else:
         print(f"Platform list version {st['head'][:12]} ({len(mine(st['list']))} item(s) for this computer):")
         items = run_install(p, st, interactive=sys.stdin.isatty() and not a.no_signin, signin=not a.no_signin,
-                            vault_dir=getattr(a, "vault_dir", None) or "", vault=not getattr(a, "no_vault", False))
+                            vault_dir=getattr(a, "vault_dir", None) or "", vault=not getattr(a, "no_vault", False),
+                            phone_out=getattr(a, "phone_key_out", None) or "")
         show_install(items, sum(1 for x in items if x["v"] == "admin"))
     f = beat_fields(conf, report(str(conf.get("folder") or "")), _every(conf.get("every")), False)
     f["install"] = {"list": st["head"][:12] if st else "", "items": items}
@@ -2430,54 +2573,39 @@ def _admin_ready() -> str:
     return ""
 
 
-def admin(a) -> int:
-    """`homehub.py admin` - ONLY the admin copy (C:\\ProgramData\\HomeHub\\homehub.py, admin-only), in an admin
-    session (SSH via Tailscale as his admin account). It takes the signed list authorization the user's helper carries
-    and checks it ALL again with its own pinned keys and its own list state (chain / first = the current list, default
-    branch, the file at exactly head), shows the admin items still missing or older, and runs winget (its absolute
-    system path, scope machine) only on a typed "yes"."""
-    why = _admin_ready()
-    if why:
-        print("Not done: " + why)
-        return 1
-    p = _paths()
-    try:
-        trust = clean_trust(_load_json(p["trust"], None))
-    except ValueError:
-        print("The admin copy has no pinned approval keys: run the SSH set-up of your onboarding package again.")
-        return 1
-    trust, hold, lines = refresh(p, trust)
-    for x in lines:
-        print(x)
-    hold = hold or not trust["pins"] or time.time() - last_ok(p) > FRESH
-    carried = _load_json(user_platform_file(), {})
-    auths = carried.get("auths") if isinstance(carried, dict) and isinstance(carried.get("auths"), list) else []
+def admin_install(p: dict, trust: dict, auths: list, hold: bool, ask: bool, only_list: bool = False) -> str:
+    """The admin items of the authorized platform list (the admin copy only): the signed list authorization the
+    user's helper carries (untrusted) is checked ALL again with this copy's own pinned keys and its own list state
+    (chain / first = the current list, default branch, the file at exactly head); then winget (its absolute system
+    path, scope machine) for what is missing or older. ask = a typed "yes" first (SSH / admin window); a signed action
+    (T-037) is the owner's yes already. -> a result word: installed / nothing / failed (an install didn't work) / hold
+    (nothing was run: keys or the list not confirmed by GitHub now)."""
     st, _, lines = take_lists(p, trust, auths, hold=hold)
     for x in lines:
         print(x)
     if not st:
         print("No platform list is authorized for the admin copy: nothing waits. (Run the check as yourself first.)")
-        return 0
+        return "hold" if hold else "nothing"
     try:
         lst, sha = fetch_install_list(st["repo"], st["head"])
     except (HelperError, ValueError):
         print("GitHub couldn't give the authorized list again now: nothing was run. Try again later.")
-        return 1
+        return "hold"
     if sha != st["sha"] or lst != st["list"]:
         print("The list on GitHub at the authorized version isn't the one taken: nothing was run.")
-        return 1
+        return "hold"
     todo = [x for x in mine(lst) if x["admin"] and word_for(x, installed_version(x)) in ("missing", "old")]
     if not todo:
         print("Nothing waits for an admin OK on this computer.")
-        return 0
+        return "nothing"
     print(f"Waiting for your admin OK (platform list {st['head'][:12]}, authorized with your passkey, checked here):")
     for x in todo:
         print(f"  {x['id']} {x['version']} ({x['source']}; {x['url']})")
-    if a.list:
-        return 0
-    if typed('Type "yes" to install these for every user of this computer: ') != "yes":
+    if only_list:
+        return "nothing"
+    if ask and typed('Type "yes" to install these for every user of this computer: ') != "yes":
         print("Nothing was run.")
-        return 0
+        return "nothing"
     for x in todo:
         print(f"Installing {x['id']} {x['version']} for every user ...")
         _run_shown(install_cmd(x, "machine"))
@@ -2485,9 +2613,41 @@ def admin(a) -> int:
     _log(p, f"admin run: {len(todo) - len(left)} of {len(todo)} installed (list {st['head'][:12]})")
     for x in todo:
         print(("  OK   " if x not in left else "  ---  ") + x["id"])
-    print("Run the check again as yourself (not admin) to send the hub the result (the onboarding check line, or "
-          "python \"%APPDATA%\\homehub-helper\\homehub.py\" install).")
-    return 0 if not left else 2
+    return "failed" if left else "installed"
+
+
+def _admin_trust(p: dict) -> tuple:
+    """(trust, hold) of the admin copy, refreshed from GitHub; (None, True) when it has no pinned keys."""
+    try:
+        trust = clean_trust(_load_json(p["trust"], None))
+    except ValueError:
+        return None, True
+    trust, hold, lines = refresh(p, trust)
+    for x in lines:
+        print(x)
+    return trust, hold or not trust["pins"] or time.time() - last_ok(p) > FRESH
+
+
+def admin(a) -> int:
+    """`homehub.py admin` - ONLY the admin copy (admin-only folder), in an admin session (SSH via Tailscale as his
+    admin account; T-037: the signed action "install-list" is the normal way, this stays the fallback). Shows the
+    admin items still missing or older and runs winget only on a typed "yes"."""
+    why = _admin_ready()
+    if why:
+        print("Not done: " + why)
+        return 1
+    p = _paths()
+    trust, hold = _admin_trust(p)
+    if trust is None:
+        print("The admin copy has no pinned approval keys: run the admin step of your onboarding package again.")
+        return 1
+    carried = _load_json(user_platform_file(), {})
+    auths = carried.get("auths") if isinstance(carried, dict) and isinstance(carried.get("auths"), list) else []
+    w = admin_install(p, trust, auths, hold, ask=True, only_list=a.list)
+    if w == "installed" or w == "failed":
+        print("Run the check again as yourself (not admin) to send the hub the result (the onboarding check line, or "
+              "python \"%APPDATA%\\homehub-helper\\homehub.py\" install).")
+    return {"installed": 0, "nothing": 0, "failed": 2}.get(w, 1)
 
 
 def admin_setup(a) -> int:
@@ -2502,12 +2662,41 @@ def admin_setup(a) -> int:
     if not repo_ok(a.approver) or len(want) < MIN_FIRST_PINS or not all(_PINFP.fullmatch(x) for x in want):
         print("Not done: give --approver=<org>/<repo> and the --keys your approval page printed.")
         return 1
+    a.machine = getattr(a, "machine", None)
+    if a.machine is not None and not _ID.fullmatch(a.machine):
+        print("Not done: the machine id isn't right.")
+        return 1
+    p = _paths()
     try:
-        trust = pin_approver(_paths(), a.approver, interactive=False, want=want)
+        trust = pin_approver(p, a.approver, interactive=False, want=want)
     except HelperError as err:
         print(f"Not done: {err}")
         return 1
+    if a.machine:   # T-037: the admin copy takes only actions signed for THIS machine
+        st = load_acts(p)
+        st["machine"] = a.machine
+        save_acts(p, st)
+    for box in (INBOX, OUTBOX):
+        if not os.path.isdir(os.path.join(p["dir"], box)):
+            print(f"(No {box} folder next to the admin copy: signed actions can't reach it. Run the admin step of the "
+                  "onboarding package again.)")
     return 0 if trust is not None and trust.get("pins") else 1
+
+
+def admin_take_update(p: dict, trust: dict, upd: object, hold: bool, ask: bool) -> str:
+    """A signed helper update for the admin copy (carried by the user's helper, untrusted): the same rules as
+    apply_update with this copy's own keys. -> installed / nothing / hold / the failure word."""
+    if hold:
+        return "hold"
+    if not isinstance(upd, dict) or not _int(upd.get("version"), 10 ** 6) or upd["version"] <= HELPER_VERSION:
+        print(f"No newer signed helper update for the admin copy (it runs version {HELPER_VERSION}).")
+        return "nothing"
+    if ask and typed(f'Type "yes" to update the admin copy to version {upd["version"]} (checked with your pinned keys): ') != "yes":
+        print("Nothing changed.")
+        return "nothing"
+    got = apply_update(p, upd, trust)
+    print("The admin copy was updated." if got == "installed" else f"The admin copy was NOT updated ({got or 'try later'}).")
+    return got if got in ("installed", "old") else (got or "failed")
 
 
 def admin_update(_a) -> int:
@@ -2520,22 +2709,694 @@ def admin_update(_a) -> int:
         print("Not done: " + why)
         return 1
     p = _paths()
-    try:
-        trust = clean_trust(_load_json(p["trust"], None))
-    except ValueError:
-        print("The admin copy has no pinned approval keys: run the SSH set-up again.")
+    trust, hold = _admin_trust(p)
+    if trust is None:
+        print("The admin copy has no pinned approval keys: run the admin step of your onboarding package again.")
         return 1
-    trust, hold, _ = refresh(p, trust)
     upd = _load_json(os.path.join(os.path.dirname(user_platform_file()), "update_offer.json"), None)
-    if hold or not isinstance(upd, dict) or not _int(upd.get("version"), 10 ** 6) or upd["version"] <= HELPER_VERSION:
-        print(f"No newer signed helper update for the admin copy (it runs version {HELPER_VERSION}).")
-        return 0
-    if typed(f'Type "yes" to update the admin copy to version {upd["version"]} (checked with your pinned keys): ') != "yes":
-        print("Nothing changed.")
-        return 0
-    got = apply_update(p, upd, trust)
-    print("The admin copy was updated." if got == "installed" else f"The admin copy was NOT updated ({got or 'try later'}).")
-    return 0 if got == "installed" else 1
+    w = admin_take_update(p, trust, upd, hold, ask=True)
+    return 0 if w in ("installed", "nothing") else 1
+
+
+# ---------------------------------------------------------------- T-037: the signed action queue
+# The owner signs ONE action from this FIXED menu on his approval page (approval passkey, user verified):
+# {machines, action, args, n, t, exp}. The hub only stores and relays it: the user's helper picks it up over its OWN
+# outward long-poll (POST /mx/actions, held open up to POLL seconds; the heartbeat stays the fallback), checks it here
+# with the PINNED keys (the machine id, the menu, the counter, the time window, the expiry) and runs only this file's
+# own code for it. The admin part goes to the ADMIN COPY through its inbox (untrusted carrier: the admin copy checks
+# everything again with ITS keys and ITS counter). A new action only ever arrives inside a signed helper update.
+ACTION_CTX = "homehub-action-v1"   # homehub/machines.py + assets/approve-page/approve.js: the same bytes
+ACTIONS = {"nord-pause": {"minutes": (5, 240)}, "nord-resume": {}, "install-list": {}, "helper-update": {},
+           "helper-restart": {}}
+ACTION_PARTS = {"nord-pause": ("user", "admin"), "nord-resume": ("user", "admin"), "install-list": ("admin",),
+                "helper-update": ("user", "admin"), "helper-restart": ("user", "admin")}
+ACTION_TTL = 24 * 3600
+ACTION_WORDS = ("done", "paused", "resumed", "installed", "nothing", "restarting", "not-here", "no-admin", "failed",
+                "hold", "key", "binding", "origin", "uv", "signature", "old", "expired", "stale", "machine", "action",
+                "shape", "untested", "busy")
+POLL = 50                       # seconds the hub may hold the long-poll (homehub/machines.py POLL_MAX)
+POLL_BACKOFF = (10, 300)        # seconds: a network error waits 10, doubling to 5 minutes
+ACTION_MAX_RESULTS = 40
+NORD_SERVICES = ("nordvpn-service", "nordsec-threatprotection-service")
+NORD_APP = "NordVPN.exe"
+INBOX, OUTBOX = "inbox", "outbox"   # in the admin folder: the user may only ADD a file to inbox and read outbox
+ADMIN_TICK = 2                  # seconds between the admin copy's looks at its inbox
+MAX_SPOOL = 256 * 1024
+_SPOOL = re.compile(r"a-[0-9]{1,16}-[0-9a-f]{8}\.json")
+_ACT = {"off_until": 0.0, "back": 0, "trust": None, "hold": True, "t_at": 0.0}   # the user loop's own state (memory)
+
+
+def action_challenge(machines: list, action: str, args: dict, n: int, t: int, exp: int) -> bytes:
+    body = json.dumps({"action": action, "args": args, "exp": exp, "machines": sorted(machines), "n": n, "t": t},
+                      sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256((ACTION_CTX + "\n" + body).encode()).digest()
+
+
+def verify_action(act: object, trust: dict, machine: str, last: int, now: float | None = None, since: int = 0) -> dict:
+    """One relayed action -> {action, args, n, exp}, or Refused(why): exactly the signed fields; THIS machine named;
+    an action of this file's own menu with its exact arguments; a pinned approval passkey signed exactly it (UV, the
+    approval page's website); n newer than any action this copy took; not expired; signed at most a day before its
+    expiry and not in the future."""
+    if not isinstance(act, dict) or set(act) != {"machines", "action", "args", "n", "t", "exp", "a"}:
+        raise Refused("shape")
+    ms, action, args, n, t, exp = (act[k] for k in ("machines", "action", "args", "n", "t", "exp"))
+    if not isinstance(ms, list) or not 0 < len(ms) <= 10 or not all(isinstance(x, str) and _ID.fullmatch(x) for x in ms) \
+            or len(set(ms)) != len(ms) or not _int(n, 2 ** 53) or not _int(t, 2 ** 40) or not _int(exp, 2 ** 40):
+        raise Refused("shape")
+    if not isinstance(action, str) or action not in ACTIONS:
+        raise Refused("action")
+    spec = ACTIONS[action]
+    if not isinstance(args, dict) or set(args) != set(spec) or any(
+            not isinstance(args[k], int) or isinstance(args[k], bool) or not lo <= args[k] <= hi
+            for k, (lo, hi) in spec.items()):
+        raise Refused("shape")
+    if machine not in ms:
+        raise Refused("machine")
+    _answer_ok(act["a"], trust, action_challenge(ms, action, args, n, t, exp))
+    if n <= last or t < since:
+        raise Refused("old")
+    now = time.time() if now is None else now
+    if not t < exp <= t + ACTION_TTL or t > now + 600:
+        raise Refused("stale")
+    if now > exp:
+        raise Refused("expired")
+    return {"action": action, "args": {k: int(v) for k, v in args.items()}, "n": n, "exp": exp}
+
+
+def _acts_path(p: dict) -> str:
+    return os.path.join(p["dir"], "actions.json")
+
+
+def load_acts(p: dict) -> dict:
+    """actions.json (600): last (the newest VERIFIED action number taken here: replay; told to the hub), seen (<= 50
+    numbers refused here: never looked at again, never a gate), results [{n, part, word}] not yet told, nord {until, gui}, fwd ["n:word"] (admin
+    results already passed on), machine (the admin copy: its machine id, set by admin-setup)."""
+    d = _load_json(_acts_path(p), {})
+    out = {"last": d.get("last") if _int(d.get("last"), 2 ** 53) else 0,
+           "seen": [x for x in d.get("seen") or [] if _int(x, 2 ** 53)][-50:] if isinstance(d.get("seen"), list) else [],
+           "results": [r for r in d.get("results") or [] if isinstance(r, dict) and set(r) == {"n", "part", "word"}
+                       and _int(r["n"], 2 ** 53) and r["part"] in ("user", "admin") and r["word"] in ACTION_WORDS]
+           [-ACTION_MAX_RESULTS:] if isinstance(d.get("results"), list) else [],
+           "nord": d.get("nord") if isinstance(d.get("nord"), dict) and _int(d["nord"].get("until"), 2 ** 40) else {},
+           "fwd": [x for x in d.get("fwd") or [] if isinstance(x, str) and len(x) < 40][-100:]
+           if isinstance(d.get("fwd"), list) else [],
+           "machine": d.get("machine") if isinstance(d.get("machine"), str) and _ID.fullmatch(d.get("machine") or "")
+           else ""}
+    return out
+
+
+def save_acts(p: dict, st: dict) -> None:
+    _save_private(_acts_path(p), st)
+
+
+def _result(st: dict, n: int, part: str, word: str) -> None:
+    st["results"] = ([r for r in st["results"] if not (r["n"] == n and r["part"] == part)]
+                     + [{"n": n, "part": part, "word": word if word in ACTION_WORDS else "failed"}])[-ACTION_MAX_RESULTS:]
+
+
+# -- NordVPN (Windows only; every program by its absolute system path, fixed arguments)
+def _sys32(name: str) -> str:
+    return os.path.join(_known_folder(0x25) or r"C:\Windows\System32", name)   # CSIDL_SYSTEM
+
+
+def nord_services() -> dict:
+    """{service: running?} for the NordVPN services that exist here ({} = none / not Windows)."""
+    if os.name != "nt":
+        return {}
+    out = {}
+    for svc in NORD_SERVICES:
+        c, so, _ = _run([_sys32("sc.exe"), "query", svc], timeout=20)
+        if c == 0:
+            out[svc] = "RUNNING" in so
+    return out
+
+
+def nord_app() -> str:
+    """NordVPN's app (Program Files), '' when it isn't installed."""
+    pf = program_files()
+    exe = os.path.join(pf, "NordVPN", NORD_APP) if pf else ""
+    return exe if exe and os.path.isfile(exe) else ""
+
+
+def nord_app_running() -> bool:
+    if os.name != "nt":
+        return False
+    c, so, _ = _run([_sys32("tasklist.exe"), "/FI", f"IMAGENAME eq {NORD_APP}", "/NH"], timeout=20)
+    return c == 0 and NORD_APP.lower() in so.lower()
+
+
+def nord_kill_app() -> None:
+    _run([_sys32("taskkill.exe"), "/IM", NORD_APP, "/F"], timeout=30)
+
+
+def nord_start_app() -> bool:
+    exe = nord_app()
+    if not exe:
+        return False
+    try:
+        subprocess.Popen([exe], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         close_fds=True, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+        return True
+    except OSError:
+        return False
+
+
+def nord_set_services(on: bool) -> bool:
+    """Stop (on=False) or start the NordVPN services; True when every one that exists ends in the wanted state."""
+    have = nord_services()
+    for svc in have:
+        _run([_sys32("sc.exe"), "start" if on else "stop", svc], timeout=60)
+    for _ in range(15):
+        now = nord_services()
+        if all(v == on for v in now.values()):
+            return True
+        _sleep(2)
+    return False
+
+
+def nord_start_types() -> dict:
+    """{service: "auto" | "demand" | "disabled" | ...} (sc.exe qc), recorded at pause time."""
+    out = {}
+    for svc in NORD_SERVICES:
+        c, so, _ = _run([_sys32("sc.exe"), "qc", svc], timeout=20)
+        m = re.search(r"START_TYPE\s*:\s*\d+\s+([A-Z_]+)", so) if c == 0 else None
+        if m:
+            out[svc] = {"AUTO_START": "auto", "DEMAND_START": "demand", "DISABLED": "disabled"}.get(m.group(1), "other")
+    return out
+
+
+NORD_TASK = "HomeHub NordVPN resume"   # the one-shot SYSTEM task: sc.exe start at the pause's end, no Python needed
+
+
+def nord_backstop(p: dict, until: int) -> bool:
+    """At pause time (admin copy): a one-shot task as SYSTEM that starts both services at the end time even if this
+    helper is gone (cmd.exe + sc.exe by their System32 paths; the XML in the admin-only folder; the time in ISO form,
+    no locale)."""
+    if os.name != "nt":
+        return False
+    at = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(until + 30))
+    args = " & ".join(f'"{_sys32("sc.exe")}" start {svc}' for svc in NORD_SERVICES)
+    xml = ('<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" '
+           'xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Triggers><TimeTrigger>'
+           f'<StartBoundary>{at}</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers><Principals>'
+           '<Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal>'
+           '</Principals><Settings><StartWhenAvailable>true</StartWhenAvailable><DisallowStartIfOnBatteries>false'
+           '</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries></Settings>'
+           f'<Actions Context="Author"><Exec><Command>{_xml(_sys32("cmd.exe"))}</Command>'
+           f'<Arguments>/c {_xml(args)}</Arguments></Exec></Actions></Task>')
+    path = os.path.join(p["dir"], "nord-resume-task.xml")
+    try:
+        with open(path, "w", encoding="utf-16") as f:
+            f.write(xml)
+    except OSError:
+        return False
+    c, _, _ = _run([_sys32("schtasks.exe"), "/Create", "/TN", NORD_TASK, "/XML", path, "/F"], timeout=60)
+    return c == 0
+
+
+def nord_backstop_off() -> None:
+    if os.name == "nt":
+        _run([_sys32("schtasks.exe"), "/Delete", "/TN", NORD_TASK, "/F"], timeout=60)
+
+
+def nord_user(p: dict, st: dict, action: str, minutes: int = 0) -> str:
+    """The USER part: NordVPN's app (it runs as you). Pause = close it and remember to open it again at the end."""
+    if not nord_app() and not nord_app_running():
+        return "not-here"
+    if action == "nord-pause":
+        was = nord_app_running()
+        if was:
+            nord_kill_app()
+        st["nord"] = {"until": int(time.time()) + minutes * 60, "gui": bool(was or (st.get("nord") or {}).get("gui"))}
+        _log(p, f"NordVPN app paused for {minutes} min (signed action)")
+        return "paused"
+    st["nord"] = {}
+    if not nord_app_running():
+        nord_start_app()
+    _log(p, "NordVPN app back on (signed action)")
+    return "resumed"
+
+
+def nord_resume_admin(p: dict, st: dict) -> bool:
+    """End a pause (admin): the start types put back (Automatic only where it was Automatic before the pause), the
+    services started; the pause record is kept until they report running (the next round tries again)."""
+    nd = st.get("nord") or {}
+    types = nd.get("types") if isinstance(nd.get("types"), dict) else {}
+    now = nord_start_types()
+    for svc, was in types.items():
+        if svc in NORD_SERVICES and was == "auto" and now.get(svc) not in (None, "auto"):
+            _run([_sys32("sc.exe"), "config", svc, "start=", "auto"], timeout=30)
+    good = nord_set_services(True)
+    if good:
+        st["nord"] = {}
+        nord_backstop_off()
+    else:
+        st["nord"] = {**nd, "until": int(nd.get("until") or time.time()), "tries": int(nd.get("tries", 0) or 0) + 1}
+    return good
+
+
+def nord_admin(p: dict, st: dict, action: str, minutes: int = 0, n: int = 0) -> str:
+    """The ADMIN part: the NordVPN services (they filter inbound traffic, Tailscale's too). Pause = stop them (and
+    the app, in every session); they come back at the end from this copy's own timer AND a one-shot SYSTEM task
+    (nord_backstop), hub or no hub."""
+    if not nord_services():
+        return "not-here"
+    if action == "nord-pause":
+        until = int(time.time()) + minutes * 60
+        old = st.get("nord") or {}
+        st["nord"] = {"until": until, "types": old.get("types") or nord_start_types(), "n": n}
+        save_acts(p, st)   # the timer is on disk BEFORE anything stops: a crash still resumes
+        nord_backstop(p, until)
+        nord_kill_app()
+        good = nord_set_services(False)
+        _log(p, f"NordVPN services paused for {minutes} min (signed action)")
+        return "paused" if good else "failed"
+    good = nord_resume_admin(p, st)
+    _log(p, "NordVPN services back on (signed action)" if good else "NordVPN services did NOT start (trying again)")
+    return "resumed" if good else "failed"
+
+
+def nord_tick(p: dict, st: dict, admin: bool, out: list | None = None) -> bool:
+    """The local timer (every loop round, and at start: also after a restart or a reboot): a pause whose minutes are
+    up is ended HERE, whether or not the hub can be reached. While it runs, services that came back are stopped
+    again (admin). Admin: the record stays until the services report running (retried every round; "failed" goes
+    to the outbox once, through out). True when st changed."""
+    nd = st.get("nord") or {}
+    if not nd:
+        return False
+    if time.time() >= nd.get("until", 0):
+        if admin:
+            tries = int(nd.get("tries", 0) or 0)
+            if nord_resume_admin(p, st):
+                _log(p, "NordVPN services back on (the pause ended)")
+            elif tries == 0 and out is not None and _int(nd.get("n"), 2 ** 53):
+                out.append((nd["n"], "failed"))   # told once; it keeps trying every round
+            return True
+        st["nord"] = {}
+        if nd.get("gui") and not nord_app_running():
+            nord_start_app()
+            _log(p, "NordVPN app back on (the pause ended)")
+        return True
+    if admin and any(nord_services().values()):
+        nord_set_services(False)   # e.g. after a reboot inside the pause (services on Automatic)
+    return False
+
+
+# -- the user's helper: pick up, check, run, hand the admin part on
+def admin_box(which: str) -> str:
+    return os.path.join(ADMIN_DIR, which) if ADMIN_DIR else ""
+
+
+def spool_admin(p: dict, act: dict) -> str:
+    """The admin part goes to the admin copy's inbox (you may only add a file there), with what it may need: the
+    signed list authorizations (platform.json) and the signed helper update this helper last got. All of it untrusted
+    there. -> '' (handed on) or no-admin."""
+    box = admin_box(INBOX)
+    if not box:   # review of 4eb47f1: no isdir() here - he may not read the inbox's attributes; the open says it
+        return "no-admin"
+    plat = _load_json(p["platform"], {})
+    carry = {"act": act, "auths": plat.get("auths") if isinstance(plat.get("auths"), list) else [],
+             "update": _load_json(p["offer_upd"], None)}
+    data = json.dumps(carry, separators=(",", ":")).encode()
+    if len(data) > MAX_SPOOL:
+        carry["auths"] = carry["auths"][-5:]
+        data = json.dumps(carry, separators=(",", ":")).encode()
+    try:
+        fd = os.open(os.path.join(box, f"a-{int(act['n'])}-{secrets.token_hex(4)}.json"),
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except OSError:
+        return "no-admin"
+    return ""
+
+
+def forward_admin(p: dict, st: dict) -> bool:
+    """The admin copy's result words (outbox/results.json, readable by you; untrusted, shape-checked) -> told to the
+    hub once each. True when st changed."""
+    box = admin_box(OUTBOX)
+    if not box:
+        return False
+    d = _load_json(os.path.join(box, "results.json"), {})
+    changed = False
+    for r in (d.get("results") or [])[-ACTION_MAX_RESULTS:] if isinstance(d.get("results"), list) else []:
+        if isinstance(r, dict) and _int(r.get("n"), 2 ** 53) and r.get("word") in ACTION_WORDS \
+                and f"{r['n']}:{r['word']}" not in st["fwd"]:
+            _result(st, r["n"], "admin", r["word"])   # the latest word per action wins
+            st["fwd"] = (st["fwd"] + [f"{r['n']}:{r['word']}"])[-100:]
+            changed = True
+    return changed
+
+
+def _user_trust(p: dict) -> tuple:
+    """(trust, hold) for actions; approver-key.json is asked on GitHub at most hourly (a key dropped there is dropped
+    here, as on check)."""
+    if _ACT["trust"] is None or time.time() - _ACT["t_at"] > 3600:
+        try:
+            trust = clean_trust(_load_json(p["trust"], None))
+        except ValueError:
+            _ACT.update(trust=None, hold=True, t_at=time.time())
+            return None, True
+        trust, hold, _ = refresh(p, trust)
+        _ACT.update(trust=trust, hold=hold, t_at=time.time())
+    hold = _ACT["hold"] or not (_ACT["trust"] or {}).get("pins") or time.time() - last_ok(p) > FRESH or UNTESTED
+    return _ACT["trust"], hold
+
+
+def user_action(conf: dict, p: dict, st: dict, ent: dict) -> tuple:
+    """The USER part of a verified action. -> (word, restart?)."""
+    a = ent["action"]
+    if a in ("nord-pause", "nord-resume"):
+        return nord_user(p, st, a, ent["args"].get("minutes", 0)), False
+    if a == "helper-restart":
+        return "restarting", True
+    if a == "helper-update":
+        try:
+            out = sync(conf, p, quiet=True, take_offers=False)
+        except HelperError:
+            return "failed", False
+        w = out.get("update") or ""
+        if w == "installed":
+            return "installed", True
+        return ("nothing" if w in ("", "old") else w if w in ACTION_WORDS else "failed"), False
+    return "action", False
+
+
+def run_actions(conf: dict, p: dict, acts: object) -> bool:
+    """The actions the hub relayed: each checked here, then this file's own code. -> True = restart the helper."""
+    if not isinstance(acts, list):
+        return False
+    trust, hold = _user_trust(p)
+    st = load_acts(p)
+    restart = False
+    for act in sorted((x for x in acts[:MAX_LIST] if isinstance(x, dict) and _int(x.get("n"), 2 ** 53)),
+                      key=lambda x: x["n"]):
+        n = act["n"]
+        if n <= st["last"] or n in st["seen"]:
+            continue   # taken already (the VERIFIED counter), or refused before: never looked at again
+        try:
+            if trust is None:
+                raise Refused("key")
+            ent = verify_action(act, trust, conf["machine"], st["last"], since=load_list(p)["since"])
+            if hold and ent["action"] != "nord-resume":   # turning NordVPN back on only gives back
+                raise Refused("untested" if UNTESTED else "hold")
+        except Refused as e:
+            # review of 4eb47f1: a refused number never moves a gate (a junk n = 2**53-1 must not block later
+            # actions); it goes into a small capped set, and its word tells the hub to stop sending it
+            st["seen"] = (st["seen"] + [n])[-50:]
+            _result(st, n, "user", e.why if e.why in ACTION_WORDS else "shape")
+            _log(p, f"action {n} REFUSED ({e.why})")
+            save_acts(p, st)
+            continue
+        st["last"] = n   # used up BEFORE it runs
+        save_acts(p, st)
+        _log(p, f"action {n} {ent['action']} {ent['args']} taken (signed with key {act['a']['id'][:12]})")
+        parts = ACTION_PARTS[ent["action"]]
+        if "user" in parts:
+            w, r = user_action(conf, p, st, ent)
+            _result(st, n, "user", w)
+            restart = restart or r
+        if "admin" in parts:
+            w = spool_admin(p, act)
+            if w:
+                _result(st, n, "admin", w)
+        save_acts(p, st)
+    save_acts(p, st)
+    return restart
+
+
+def _tell(conf: dict, p: dict, st: dict, wait: int, sha: str) -> dict:
+    sent = list(st["results"])
+    ans = send(conf["hub"], "/mx/actions", p, {"kind": "actions", "machine": conf["machine"], "helper": sha,
+                                               "last": st["last"], "results": sent, "wait": int(wait)},
+               timeout=POLL + 30)
+    st2 = load_acts(p)
+    st2["results"] = [r for r in st2["results"] if r not in sent]
+    save_acts(p, st2)
+    return ans
+
+
+def wait_actions(conf: dict, p: dict, seconds: float, sha: str) -> bool:
+    """The time between two heartbeats: the outward long-poll for signed actions (seconds to arrive), the local
+    NordVPN timer and the admin copy's results. A hub from before T-037 ("bad") = plain waiting for an hour.
+    -> True = restart the helper (an update was installed, or the owner asked for it)."""
+    end = time.time() + seconds
+    while True:
+        st = load_acts(p)
+        if nord_tick(p, st, admin=False) | forward_admin(p, st):
+            save_acts(p, st)
+        left = end - time.time()
+        if left <= 0:
+            return False
+        if _ACT["off_until"] > time.time():
+            _sleep(min(left, 60))
+            continue
+        try:
+            ans = _tell(conf, p, st, min(POLL, max(0, int(left) - 1)), sha)
+        except HelperError as err:
+            w = err.word or "net"
+            if w in ("bad", "http"):
+                _ACT["off_until"] = time.time() + 3600   # this hub doesn't take actions (yet)
+            elif w in STOP_WORDS or w in HOLD_WORDS or w == "slow":
+                _ACT["off_until"] = time.time() + 15 * 60   # the heartbeat says why (and stops when it must)
+            else:
+                _ACT["back"] = min(POLL_BACKOFF[1], _ACT["back"] * 2 if _ACT["back"] else POLL_BACKOFF[0])
+                _sleep(min(left, _ACT["back"]))
+            continue
+        _ACT["back"] = 0
+        acts = ans.get("actions") if isinstance(ans.get("actions"), list) else []
+        st = load_acts(p)
+        new = [x for x in acts if isinstance(x, dict) and _int(x.get("n"), 2 ** 53) and x["n"] > st["last"]
+               and x["n"] not in st["seen"]]
+        if run_actions(conf, p, acts):
+            try:
+                _tell(conf, p, load_acts(p), 0, sha)   # the result goes before the restart
+            except HelperError:
+                pass   # it goes with the next start's first look
+            return True
+        if not new:   # nothing new (a hub that keeps sending what was refused): never a tight loop
+            _sleep(min(max(left, 1), 15) if acts else 1)
+
+
+# -- the admin copy: its own loop (an admin-only scheduled task, as SYSTEM: T-037), no SSH needed
+def _open_nofollow(path: str) -> int:
+    """A file descriptor for ONE plain inbox file, never through a link (review of 4eb47f1). Windows: CreateFileW with
+    FILE_FLAG_OPEN_REPARSE_POINT + DELETE_ON_CLOSE (deleted by this same handle), refused when it is a reparse point
+    or a folder, has a second hard link or is over MAX_SPOOL; elsewhere O_NOFOLLOW + the same checks. OSError
+    otherwise."""
+    if os.name == "nt":
+        import ctypes  # noqa: PLC0415
+        import msvcrt  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+        k = ctypes.windll.kernel32
+        k.CreateFileW.restype = wintypes.HANDLE
+        k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                  wintypes.DWORD, wintypes.HANDLE]
+        h = k.CreateFileW(path, 0x80000000 | 0x00010000, 1 | 4, None, 3, 0x00200000 | 0x04000000, None)
+        if not h or h == wintypes.HANDLE(-1).value:
+            raise OSError("open")
+
+        class Info(ctypes.Structure):
+            _fields_ = [("attr", wintypes.DWORD), ("c", wintypes.FILETIME), ("a", wintypes.FILETIME),
+                        ("w", wintypes.FILETIME), ("vol", wintypes.DWORD), ("hi", wintypes.DWORD),
+                        ("lo", wintypes.DWORD), ("links", wintypes.DWORD), ("ih", wintypes.DWORD), ("il", wintypes.DWORD)]
+        i = Info()
+        if not k.GetFileInformationByHandle(wintypes.HANDLE(h), ctypes.byref(i)) or i.attr & 0x410 or i.links != 1 \
+                or i.hi or i.lo > MAX_SPOOL:
+            k.CloseHandle(wintypes.HANDLE(h))   # DELETE_ON_CLOSE: it goes
+            raise OSError("not a plain file")
+        return msvcrt.open_osfhandle(h, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_SPOOL:
+        os.close(fd)
+        raise OSError("not a plain file")
+    return fd
+
+
+def _take_spool(path: str) -> object:
+    """One inbox file: read once (no link, a plain file, capped), then deleted. Untrusted."""
+    try:
+        fd = _open_nofollow(path)
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(MAX_SPOOL + 1)
+        if os.name != "nt":
+            os.remove(path)
+        return json.loads(data.decode("utf-8")) if len(data) <= MAX_SPOOL else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return None
+
+
+def admin_action(p: dict, st: dict, trust: dict | None, hold: bool, carry: object) -> tuple:
+    """One carried action in the admin copy -> (n or 0, word, restart?). Everything is checked again here with this
+    copy's own pinned keys and counter; the carried list authorizations and helper update too (by admin_install /
+    admin_take_update)."""
+    if not isinstance(carry, dict) or not isinstance(carry.get("act"), dict) or not _int(carry["act"].get("n"), 2 ** 53):
+        return 0, "shape", False
+    act, n = carry["act"], carry["act"]["n"]
+    try:
+        if trust is None:
+            raise Refused("key")
+        if not st["machine"]:
+            raise Refused("machine")
+        ent = verify_action(act, trust, st["machine"], st["last"], since=0)
+        if hold and ent["action"] != "nord-resume":
+            raise Refused("hold")
+        if "admin" not in ACTION_PARTS[ent["action"]]:
+            raise Refused("action")
+    except Refused as e:
+        _log(p, f"action {n} REFUSED by the admin copy ({e.why})")
+        return n, e.why if e.why in ACTION_WORDS else "shape", False
+    st["last"] = n
+    save_acts(p, st)
+    _log(p, f"action {n} {ent['action']} {ent['args']} taken by the admin copy")
+    a = ent["action"]
+    if a in ("nord-pause", "nord-resume"):
+        return n, nord_admin(p, st, a, ent["args"].get("minutes", 0), n), False
+    if a == "helper-restart":
+        return n, "restarting", True
+    auths = carry.get("auths") if isinstance(carry.get("auths"), list) else []
+    if a == "install-list":
+        return n, admin_install(p, trust, auths, hold, ask=False), False
+    if a == "helper-update":
+        w = admin_take_update(p, trust, carry.get("update"), hold, ask=False)
+        return n, ("installed" if w == "installed" else "nothing" if w == "old" else w if w in ACTION_WORDS
+                   else "failed"), w == "installed"
+    return n, "action", False
+
+
+def _admin_results(p: dict, done: list) -> None:
+    """outbox/results.json (your helper reads it and tells the hub; onboarding looks for it): the last result words +
+    when this loop last ran (written when there is a result, else once a minute)."""
+    box = os.path.join(p["dir"], OUTBOX)
+    if not os.path.isdir(box) or os.path.islink(box):
+        return
+    path = os.path.join(box, "results.json")
+    old = _load_json(path, {})
+    if not done and _int(old.get("at"), 2 ** 40) and time.time() - old["at"] < 60:
+        return
+    res = [r for r in old.get("results") or [] if isinstance(r, dict)] if isinstance(old.get("results"), list) else []
+    res = (res + [{"n": n, "part": "admin", "word": w} for n, w in done])[-ACTION_MAX_RESULTS:]
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"at": int(time.time()), "results": res}, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def admin_loop(a) -> int:
+    """`homehub.py admin-loop` - the admin copy's own loop (run by admin-service, the admin-only scheduled task "HomeHub
+    admin helper" as SYSTEM): every ADMIN_TICK seconds it takes the actions your helper handed on (inbox), checks each
+    with its OWN pinned keys + counter and runs only its own code; ends a NordVPN pause when its minutes are up (also
+    with no hub and no network). It never talks to the hub and never runs what a file says."""
+    why = _admin_ready()
+    if why:
+        print("Not done: " + why)
+        return 1
+    p = _paths()
+    inbox = os.path.join(p["dir"], INBOX)
+    sha, trust, hold, t_at = self_sha(), None, True, 0.0
+    while True:
+        # FIRST, on its own (review of 4eb47f1): NordVPN comes back whatever else fails in this round
+        failed = []
+        try:
+            st = load_acts(p)
+            if nord_tick(p, st, admin=True, out=failed):
+                save_acts(p, st)
+        except Exception:  # noqa: BLE001 - the timer is tried again next round
+            pass
+        if failed:
+            _admin_results(p, failed)
+        if self_sha() != sha:
+            return RESTART
+        if trust is None and time.time() - t_at > 300 or time.time() - t_at > 3600:
+            trust, hold = _admin_trust(p)
+            t_at = time.time()
+        done, restart = [], False
+        try:
+            names = os.listdir(inbox) if os.path.isdir(inbox) and not os.path.islink(inbox) else []
+        except OSError:
+            names = []
+        for x in names:   # a name of another shape is never read: deleted
+            if not _SPOOL.fullmatch(x):
+                try:
+                    os.remove(os.path.join(inbox, x))
+                except OSError:
+                    pass
+        names = sorted(x for x in names if _SPOOL.fullmatch(x))
+        for name in names[:20]:
+            carry = _take_spool(os.path.join(inbox, name))
+            st = load_acts(p)
+            n, w, r = admin_action(p, st, trust, hold, carry)
+            if n:
+                done.append((n, w))
+            restart = restart or r
+        _admin_results(p, done)
+        if restart:
+            return RESTART
+        if getattr(a, "once", False):
+            return 0
+        _sleep(ADMIN_TICK)
+
+
+def admin_service(_a) -> int:
+    """`homehub.py admin-service` - what the admin-only scheduled task runs: self-tests the admin copy (the all-users
+    Python, -I), puts .prev back after SELFTEST_TRIES failures, and keeps admin-loop running (again at once after an
+    update or a restart action, a minute after a crash)."""
+    why = _admin_ready()
+    if why:
+        print("Not done: " + why)
+        return 1
+    p = _paths()
+    me = os.path.abspath(__file__)
+    fails = 0
+    while True:
+        c, so, _ = _run([sys.executable, "-I", me, "--selftest"], timeout=120)
+        if c != 0 or "selftest ok" not in so:
+            fails += 1
+            prev = me + ".prev"
+            if fails >= SELFTEST_TRIES and os.path.isfile(prev):
+                c2, so2, _ = _run([sys.executable, "-I", prev, "--selftest"], timeout=120)
+                if c2 == 0 and "selftest ok" in so2:
+                    shutil.copyfile(prev, me)
+                    _fail(p, "rollback")
+                    fails = 0
+                    continue
+            _sleep(60)
+            continue
+        fails = 0
+        try:
+            rc = subprocess.call([sys.executable, "-I", me, "admin-loop"])
+        except OSError:
+            rc = 1
+        if rc == 0:
+            return 0
+        _sleep(2 if rc == RESTART else 60)
+
+
+# -- T-036: NordVPN in the health check (plain words; nothing of it goes to the hub)
+def vpn_notes() -> list:
+    """What a VPN here does to Tailscale / SSH, in plain words ([] = nothing found)."""
+    if os.name != "nt":
+        return []
+    out = []
+    svcs = nord_services()
+    if svcs:
+        out.append("NordVPN is installed here. Its services (" + ", ".join(
+            f"{k}: {'running' if v else 'stopped'}" for k, v in svcs.items()) + ") block connections coming IN over "
+            "Tailscale (SSH from your phone) even while NordVPN is disconnected. To reach this computer, pause NordVPN "
+            "from your hub (a signed action: it turns itself back on), or stop those two services.")
+    c, so, _ = _run([_sys32("netsh.exe"), "interface", "ipv4", "show", "route"], timeout=20)
+    if c == 0 and any("100.64.0.0/10" in ln and "nordlynx" in ln.lower() for ln in so.splitlines()):
+        out.append("NordVPN Meshnet is on: it sends Tailscale's own addresses (100.64.0.0/10) into NordLynx, so "
+                   "Tailscale can't reach this computer. Turn Meshnet off in the NordVPN app.")
+    return out
 
 
 def show(rep: dict) -> bool:
@@ -2606,10 +3467,9 @@ def enrol(a) -> int:
     p = _paths()
     if os.path.exists(p["conf"]):
         print("This computer is already set up for the hub; going on replaces its key.")
-    folder = check_folder(a.folder if a.folder is not None else
-                          _ask("Projects folder [~/projects]: ", "~/projects", a.yes))
+    folder = check_folder(a.folder if a.folder is not None else ask_folder("~/projects", a.yes))
     if not os.path.isdir(folder):
-        if _ask(f"{folder} doesn't exist. Make it? [Y/n] ", "y", a.yes).lower() not in ("y", "yes"):
+        if _ask(f"The folder {folder} doesn't exist yet. Make it now? [Y/n] ", "y", a.yes).lower() not in ("y", "yes"):
             raise HelperError("Nothing changed: no projects folder.")
         os.makedirs(folder, exist_ok=True)
     os.makedirs(p["dir"], exist_ok=True)
@@ -2665,8 +3525,10 @@ def enrol(a) -> int:
             sync({"hub": hub, "machine": a.machine, "folder": folder}, p)
         except HelperError as err:
             print(f"(Couldn't fetch approvals now: {err})")
-    if not getattr(a, "no_autostart", False) and _ask("\nStart the helper by itself when this computer starts, so the hub notices "
-                                   "when it goes silent or restarts? [Y/n] ", "y", a.yes).lower() in ("y", "yes"):
+    if not getattr(a, "no_autostart", False) and _ask(
+            "\nStart the helper by itself each time you sign in to this computer? It tells the hub every few minutes "
+            "that this computer is on (you get an alert when it goes silent) and picks up actions you sign on your "
+            "approval page. [Y/n] ", "y", a.yes).lower() in ("y", "yes"):
         try:
             install_autostart(p)
         except (HelperError, OSError) as err:
@@ -2698,6 +3560,8 @@ def check(_a) -> int:
     print("Sent to the hub.")
     show(rep)
     show_health(f["health"])
+    for x in vpn_notes():   # T-036: NordVPN blocks Tailscale / SSH coming in - said plainly
+        print("Note: " + x)
     print("")
     hold = False
     try:
@@ -2776,11 +3640,17 @@ def parser() -> argparse.ArgumentParser:
     ins.add_argument("--no-signin", action="store_true", help="don't open any sign-in")
     ins.add_argument("--no-vault", action="store_true", help="don't offer the one Bitwarden sign-in")
     ins.add_argument("--vault-dir", default=None, help="(onboard.ps1) the admin-only folder for the Tailscale key")
+    ins.add_argument("--phone-key-out", default=None, help="(onboard.ps1) where to put your phone's SSH PUBLIC key "
+                                                         "from Bitwarden")
     ad = sub.add_parser("admin", help="run the admin items that wait (an admin session: SSH via Tailscale; typed yes)")
     ad.add_argument("--list", action="store_true", help="only show what waits")
     asu = sub.add_parser("admin-setup", help="(the admin copy, run by the elevated SSH set-up) pin the approval keys")
     asu.add_argument("--approver", required=True)
     asu.add_argument("--keys", required=True)
+    asu.add_argument("--machine", default=None, help="this computer's machine id (signed actions name it)")
+    al = sub.add_parser("admin-loop", help="(the admin copy) take signed actions from its inbox (admin-service runs it)")
+    al.add_argument("--once", action="store_true", help="one round, then stop")
+    sub.add_parser("admin-service", help="(the admin copy, the admin-only scheduled task) keep admin-loop running")
     sub.add_parser("admin-update", help="(the admin copy) take a signed helper update you approved (typed yes)")
     return ap
 
@@ -2796,7 +3666,8 @@ def main(argv: list | None = None) -> int:
     try:
         return {"enrol": enrol, "check": check, "approver": approver, "reset-counter": reset_counter,
                 "autostart": autostart, "loop": loop, "install": install, "admin": admin,
-                "admin-setup": admin_setup, "admin-update": admin_update}[a.cmd](a)
+                "admin-setup": admin_setup, "admin-update": admin_update, "admin-loop": admin_loop,
+                "admin-service": admin_service}[a.cmd](a)
     except HelperError as err:
         print(f"Not done: {err}", file=sys.stderr)
         return 1

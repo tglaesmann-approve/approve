@@ -103,6 +103,35 @@ computer takes exactly the new version and checks the signature itself with the 
 the hub</a></p>
 </section>
 
+<section id="act" hidden>
+<h2>Send an action to your computers</h2>
+<p>Pick ONE action from this fixed list. Your approval passkey signs exactly that action, for exactly these computers,
+valid for the time you pick. Each computer checks the signature with the passkeys it pinned and runs only its own
+built-in code for it; the hub only passes it on (it can hold it back, never change it).</p>
+<dl class="facts">
+<dt>Computers</dt><dd><b id="x-count"></b><ul id="x-m" class="xids"></ul>
+<span class="muted small">Names, as the hub named them (unchecked): <span id="x-mn"></span></span></dd>
+</dl>
+<p><label for="x-action">Action</label><br>
+<select id="x-action">
+<option value="nord-pause">Pause NordVPN</option>
+<option value="nord-resume">Turn NordVPN back on</option>
+<option value="install-list">Run admin items</option>
+<option value="helper-update">Take the helper update</option>
+<option value="helper-restart">Restart the helper</option>
+</select></p>
+<p id="x-note" class="muted small">A paused NordVPN turns itself back on when the minutes are up. "Run admin items" =
+the admin items of your install list; "Take the helper update" = the one you already approved.</p>
+<p id="x-min-box"><label for="x-min">Minutes (5 to 240)</label><br>
+<input id="x-min" type="number" min="5" max="240" step="1" value="30" inputmode="numeric"></p>
+<p><label for="x-valid">If a computer is off, it may still start this within</label><br>
+<select id="x-valid"><option value="15">15 minutes</option><option value="60">1 hour</option>
+<option value="1440">24 hours</option></select></p>
+<p id="x-bad" class="err" role="alert" hidden></p>
+<p><button id="x-go" type="button">Sign it with my approval passkey</button></p>
+<p id="x-done" hidden>Signed. Taking you back to your hub...</p>
+</section>
+
 <section id="broken" hidden>
 <h2>This link is incomplete or damaged</h2>
 <p class="err">This link is incomplete or damaged. Start again from the project's page on your hub.</p>
@@ -235,6 +264,9 @@ account and can never be scoped to this organization.</li>
 Machines drop it the next time GitHub answers them. Deleting the file or the repository (or making it private) makes
 every machine hold: no new project, no helper update. If GitHub can't be reached, machines keep using the passkeys
 they pinned.</li>
+<li><b>Actions</b> (pause NordVPN, run admin items, update or restart the helper) come only from the fixed list above
+and only with your passkey; a new kind of action only ever arrives inside a helper update you approved. A paused
+NordVPN turns itself back on when the minutes are up, even if the hub can't be reached.</li>
 <li><b>Only run a set-up line you made yourself</b> on this page. The machine helper never asks to be run again.</li>
 </ul>
 </section>

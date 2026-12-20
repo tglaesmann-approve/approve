@@ -21,7 +21,7 @@ code { font-size: 16px; word-break: break-all; }
 button { font: inherit; font-weight: 600; min-height: 48px; padding: 8px 20px; border-radius: 24px; border: 0;
          background: var(--accent); color: var(--bg); cursor: pointer; }
 button:disabled { opacity: .5; cursor: default; }
-input, textarea { font: inherit; font-size: 16px; width: 100%; padding: 10px; border: 1px solid var(--line);
+input, textarea, select { font: inherit; font-size: 16px; width: 100%; max-width: 100%; padding: 10px; border: 1px solid var(--line);
                   border-radius: 8px; background: transparent; color: inherit; }
 textarea { font-family: ui-monospace, Menlo, Consolas, monospace; min-height: 200px; }
 label { display: block; font-weight: 600; margin-top: 12px; }
@@ -67,3 +67,4 @@ button.quiet[aria-pressed="true"] { background: var(--line); color: var(--ink); 
 .ln.hid .tx { outline: 2px dashed var(--err); }
 label.tick { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: center; min-height: 48px; font-weight: 600; }
 label.tick input { width: 24px; height: 24px; }
+ul.xids { list-style: none; padding: 0; margin: 4px 0; } ul.xids li { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }

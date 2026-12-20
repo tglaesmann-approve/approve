@@ -10,10 +10,13 @@
 #      on this computer), installs what is missing for this user (winget, per user), queues admin items, opens each
 #      sign-in and sends the hub a report (words only). T-034: ONE Bitwarden sign-in (the Bitwarden CLI is on the
 #      platform list) can stand in for the Tailscale and GitHub sign-ins: the helper reads two items from your vault
-#      folder "HomeHub" and puts each into that tool's own store, then locks Bitwarden again (Claude Code: /login).
-#   5. Offers the ADMIN COPY of the helper (C:\ProgramData\HomeHub, admin-only) + OpenSSH (key only, only on the
-#      Tailscale interface) so admin items can be OK'd from your phone: the admin copy's `admin` over SSH. That one
-#      step asks Windows for admin rights: the UAC prompt is yours to click.
+#      folder "Project registry" and puts each into that tool's own store, then locks Bitwarden again (Claude Code:
+#      /login). T-036: also your phone's SSH PUBLIC key (item "Project registry phone SSH key"): no pasting.
+#   5. Offers the ADMIN COPY of the helper (C:\ProgramData\HomeHub-helper-admin, admin-only; T-036: its own name - the
+#      old C:\ProgramData\HomeHub was the old hub's data folder) + its admin-only Windows task "HomeHub admin helper"
+#      (T-037: it takes the actions you SIGN on your approval page - pause NordVPN, admin items, helper update /
+#      restart - checked with its own pinned keys, no SSH needed) + OpenSSH (key only, only on the Tailscale
+#      interface; the fallback). That one step asks Windows for admin rights: the UAC prompt is yours to click.
 # It never asks for or reads a password, and runs nothing the hub sends.
 param(
   [Parameter(Mandatory = $true)][string]$Page,
@@ -37,6 +40,8 @@ $TsKey = ""   # T-034: the Tailscale key file from Bitwarden (admin-only folder)
 function Say([string]$t) { Write-Host $t }
 function Clear-TsKey { if ($script:TsKey) { Remove-Item -LiteralPath $script:TsKey -Force -ErrorAction SilentlyContinue } }
 function Fail([string]$t) { Clear-TsKey; Write-Host "Not done: $t" -ForegroundColor Red; exit 1 }
+$AdminName = "HomeHub-helper-admin"   # T-036: the admin folder's own name (the helper's ADMIN_NAME)
+$AdminTask = "HomeHub admin helper"   # T-037: the admin-only Windows task that runs the admin copy
 
 # every value from the line is checked before use (the line is the owner's, but a mistake must stop here)
 if ($Page -notmatch '^https://[a-z0-9](?:[a-z0-9-]{0,38})\.github\.io/(?:[A-Za-z0-9._-]{1,100}/)?$' -and
@@ -108,66 +113,116 @@ if (-not (Test-Path $Launcher)) { Fail "the helper isn't set up in $Dir." }
 # 4. check this computer: the platform list (passkey-authorized, checked by the helper), per-user installs, sign-ins
 #    T-034: when the admin step (5) will be offered, the helper may put the Tailscale auth key from Bitwarden into a
 #    folder only Administrators + SYSTEM can read (you may only add and delete a file there); the elevated step lets
-#    Tailscale read it (--auth-key=file:..., never on a command line) and deletes it at once.
+#    Tailscale read it (--auth-key=file:..., never on a command line) and deletes it at once. T-036: your phone's SSH
+#    PUBLIC key comes from Bitwarden too (no pasting); a public key is no secret.
 #    Everything from here runs in try / finally: the key file is deleted on every way out, Ctrl+C and Fail included.
 try {
 $pd = [Environment]::GetFolderPath("CommonApplicationData")
-$adminCopy = Join-Path (Join-Path $pd "HomeHub") "homehub.py"
+$adminDir = Join-Path $pd $AdminName
+$adminCopy = Join-Path $adminDir "homehub.py"
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($me -notmatch '^S-1-5-21-[0-9]{1,10}(-[0-9]{1,10}){2,4}$') { Fail "this Windows account's id looks unusual: set the admin step up by hand." }
+# the machine id for the admin copy (signed actions name it): from the line, else from this helper's own config
+$mid = $Machine
+if (-not $mid) {
+  try { $mid = [string]((Get-Content -Raw -LiteralPath (Join-Path $Dir "config.json")) | ConvertFrom-Json).machine } catch { $mid = "" }
+}
+if ($mid -notmatch '^[a-z0-9][a-z0-9-]{0,39}$') { $mid = "" }
 $sshd = Get-Service sshd -ErrorAction SilentlyContinue
 $fw = Get-NetFirewallRule -Name "HomeHub-SSH-Tailscale" -ErrorAction SilentlyContinue
-$offerAdmin = (-not $NoSsh -and (-not $sshd -or -not $fw -or -not (Test-Path $adminCopy)))
+# the admin copy is admin-only: you can't look into its folder, only at its outbox (readable by you) - the admin task
+# writes outbox\results.json while it runs
+$adminLive = Test-Path -LiteralPath (Join-Path $adminDir "outbox\results.json")
+$offerAdmin = (-not $NoSsh -and (-not $sshd -or -not $fw -or -not $adminLive))
 $vaultArgs = @()
 $knowsVault = Select-String -LiteralPath (Join-Path $Dir $Helper) -SimpleMatch '"--vault-dir"' -Quiet -ErrorAction SilentlyContinue
+$knowsPhone = Select-String -LiteralPath (Join-Path $Dir $Helper) -SimpleMatch '"--phone-key-out"' -Quiet -ErrorAction SilentlyContinue
+$kf = Join-Path $tmp "phone.pub"
 if ($offerAdmin -and $Approver -and $Keys -and $knowsVault) {
   $kd = Join-Path $tmp "vault"
   New-Item -ItemType Directory $kd | Out-Null
-  $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   $icaclsU = Join-Path ([Environment]::SystemDirectory) "icacls.exe"
   & $icaclsU $kd /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*${me}:(RD,WD,DC)"
   if ($LASTEXITCODE -eq 0) {
     $TsKey = Join-Path $kd "tailscale.key"
     $vaultArgs = @("--vault-dir=$kd")
   } else { Say "(The folder for the Tailscale key couldn't be locked: Tailscale gets its normal sign-in.)" }
+  if ($knowsPhone) { $vaultArgs += @("--phone-key-out=$kf") }
 }
 & $pyExe @pyArgs $Launcher install @vaultArgs
 $code = $LASTEXITCODE
 Update-PathNow
 
-# 5. The ADMIN COPY + SSH for admin OKs from your phone. Asked, never forced; ONE UAC prompt runs a FIXED script
-#    (values checked above, embedded as text). Everything the elevated step runs is admin-owned: the helper is COPIED
-#    into C:\ProgramData\HomeHub (Administrators + SYSTEM only, by SID) and its SHA-256 checked THERE; Python is the
-#    all-users one under Program Files; winget, icacls and PowerShell by their absolute system paths; PSModulePath =
-#    the system modules only. The admin copy pins the approval keys itself (you type the org's name in that window).
+# T-036: NordVPN blocks connections coming IN over Tailscale (SSH from your phone), even disconnected - said plainly
+$nord = @(Get-Service -Name "nordvpn-service", "nordsec-threatprotection-service" -ErrorAction SilentlyContinue)
+if ($nord.Count) {
+  Say ""
+  Say "NordVPN is installed here ($(($nord | ForEach-Object { $_.Name + ': ' + $_.Status }) -join ', '))."
+  Say "Its services block connections coming IN over Tailscale (SSH from your phone), even while NordVPN is"
+  Say "disconnected. Once the admin step below is done, pause it from your hub: Projects -> this machine -> Send an"
+  Say "action -> Pause NordVPN (it turns itself back on when the minutes are up). If NordVPN's Meshnet is on, turn it"
+  Say "off in the NordVPN app: it takes Tailscale's addresses (100.64.0.0/10)."
+}
+
+# 5. The ADMIN COPY + its admin-only task + SSH. Asked, never forced; ONE UAC prompt runs a FIXED script (values
+#    checked above, embedded as text). Everything the elevated step runs is admin-owned: the helper is COPIED into
+#    C:\ProgramData\HomeHub-helper-admin (Administrators + SYSTEM only, by SID) and its SHA-256 checked THERE; Python is
+#    the all-users one under Program Files; winget, icacls and PowerShell by their absolute system paths; PSModulePath
+#    = the system modules only. The admin copy pins the approval keys itself (you type the org's name in that window).
+#    Every step is safe to run again; the window stays open at the end and names the step that failed, if one did.
 if ($offerAdmin) {
   if (-not $Approver -or -not $Keys) {
-    Say "To set up admin OKs over SSH, make this line again on your approval page (it adds your approval keys)."
+    Say "To set up the admin step, make this line again on your approval page (it adds your approval keys)."
   } else {
     Say ""
-    Say "Admin items (for example Tailscale itself) wait until you OK them. For that this computer gets an admin-only"
-    Say "copy of the helper and SSH: key only (no passwords), only on the Tailscale network. Windows asks you once (UAC)."
-    $ans = Read-Host "Set up the admin copy + SSH for admin OKs now? [y/N]"
+    Say "ADMIN STEP. Some things need admin rights: admin items of your install list (Tailscale itself, for example)"
+    Say "and pausing NordVPN. For those, this computer gets:"
+    Say "  - an admin-only copy of the helper in $adminDir,"
+    Say "  - a Windows task '$AdminTask' that runs it at every start (as SYSTEM). It only takes actions you SIGN with"
+    Say "    your approval passkey on your approval page, checks each with your pinned keys, and runs only its own code,"
+    Say "  - SSH as a fallback: key only (no passwords), only on the Tailscale network."
+    Say "Windows asks you once (UAC)."
+    $ans = Read-Host "Set this up now? y = yes / n = not now [n]"
     if ($ans -match '^(y|yes)$') {
-      Say "Paste your PHONE's SSH PUBLIC key (one line, starts with ssh-ed25519 or ecdsa-sha2-nistp256; never a private key),"
-      Say "or press Enter to keep the keys SSH already has:"
-      $pub = (Read-Host "Public key").Trim()
-      if ($pub -and $pub -notmatch '^(ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/]{60,200}={0,2}( [A-Za-z0-9._@-]{1,64})?$') {
-        Fail "that isn't one SSH public key line: nothing was set up (run this line again to try again)."
+      $pub = ""
+      if (Test-Path -LiteralPath $kf) {
+        $pub = ((Get-Content -Raw -LiteralPath $kf) -replace '\s+', ' ').Trim()
+        if ($pub -notmatch '^(ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/]{60,200}={0,2}( [A-Za-z0-9._@-]{1,64})?$') { $pub = "" }
       }
-      $kf = Join-Path $tmp "phone.pub"
+      if ($pub) {
+        $parts = $pub.Split(" ")
+        Say "Your phone's SSH PUBLIC key from Bitwarden: $($parts[0]) ...$($parts[1].Substring($parts[1].Length - 12))$(if ($parts.Count -gt 2) { ' (' + $parts[2] + ')' })"
+        $use = Read-Host "Let that phone sign in over SSH (admin, Tailscale only)? y = yes / n = no [y]"
+        if ($use -match '^(n|no)$') { $pub = "" }
+      } else {
+        Say "Your phone's SSH key wasn't found in Bitwarden (item 'Project registry phone SSH key': a Secure note with"
+        Say "the one line, or an SSH key item). Paste your PHONE's SSH PUBLIC key instead (one line, starts with ssh-ed25519"
+        Say "or ecdsa-sha2-nistp256; NEVER a private key), or press Enter to keep the keys SSH already has:"
+        $pub = (Read-Host "Public key").Trim()
+        if ($pub -and $pub -notmatch '^(ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/]{60,200}={0,2}( [A-Za-z0-9._@-]{1,64})?$') {
+          Fail "that isn't one SSH public key line: nothing was set up (run this line again to try again)."
+        }
+      }
       $tk = if ($TsKey -and (Test-Path -LiteralPath $TsKey)) { $TsKey } else { "" }
-      if ($kf.Contains("'") -or $hf.Contains("'") -or $tk.Contains("'")) { Fail "this user's temp folder has a quote in its name: set it up by hand." }
+      $userPy = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
+      if ($kf.Contains("'") -or $hf.Contains("'") -or $tk.Contains("'") -or $userPy.Contains("'")) { Fail "this user's folders have a quote in their names: set it up by hand." }
       Set-Content -Path $kf -Value $pub -Encoding ascii
       $admin = @"
 `$ErrorActionPreference = 'Stop'
 `$sys = [Environment]::SystemDirectory
 `$env:PSModulePath = Join-Path `$sys 'WindowsPowerShell\v1.0\Modules'
 `$icacls = Join-Path `$sys 'icacls.exe'
+`$step = 'start'
 function Must([string]`$what) { if (`$LASTEXITCODE -ne 0) { throw "`$what failed (exit `$LASTEXITCODE)" } }
+function Done([int]`$rc) { Write-Host ''; Read-Host 'Press Enter to close this window'; exit `$rc }
+try {   # every step below: a failure names its step and keeps the window open (catch at the end)
 `$pf = [Environment]::GetFolderPath('ProgramFiles')
-`$d = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'HomeHub'
+`$pd = [Environment]::GetFolderPath('CommonApplicationData')
+`$d = Join-Path `$pd '$AdminName'
 # 1. the admin-only folder. One that exists WITHOUT our marker + ACL is never deleted or reused: stop, you remove it.
 #    A new one is made under a random name, locked (owner + ACL by SID), checked EMPTY (no children, no reparse
 #    point), marked, and only then renamed into place.
+`$step = '1. the admin-only folder'
 `$ok = @('S-1-5-32-544', 'S-1-5-18')
 function Locked([string]`$p) {
   `$it = Get-Item -LiteralPath `$p -Force
@@ -180,41 +235,115 @@ function Locked([string]`$p) {
 `$mark = '.homehub-admin-folder'
 if (Test-Path -LiteralPath `$d) {
   if (-not (Locked `$d) -or -not (Test-Path -LiteralPath (Join-Path `$d `$mark))) {
-    Write-Host "`$d already exists but this set-up didn't make it (or other accounts can change it). Nothing was changed: remove that folder yourself (as admin), then run the line again."
-    exit 4
+    Write-Host "STOPPED: `$d already exists but this set-up didn't make it (or other accounts can change it). Nothing was changed: remove that folder yourself (as admin), then run the line again."
+    Done 4
   }
+  Write-Host "OK: `$d is there (made by this set-up)."
 } else {
-  `$n = Join-Path (Split-Path -Parent `$d) ('HomeHub-new-' + [guid]::NewGuid().ToString('N'))
+  `$n = Join-Path `$pd ('HomeHub-new-' + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path `$n | Out-Null
   & `$icacls `$n /setowner '*S-1-5-32-544'; Must 'icacls setowner'
   & `$icacls `$n /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'; Must 'icacls grant'
   if (@(Get-ChildItem -LiteralPath `$n -Force).Count -ne 0) { throw 'the new folder is not empty' }
   if (-not (Locked `$n)) { throw 'the new folder still lets other accounts in' }
   Set-Content -LiteralPath (Join-Path `$n `$mark) -Value 'made by the HomeHub onboarding package' -Encoding ascii
-  Rename-Item -LiteralPath `$n -NewName 'HomeHub'
-  if (-not (Locked `$d)) { throw 'the HomeHub folder still lets other accounts in' }
+  Rename-Item -LiteralPath `$n -NewName '$AdminName'
+  if (-not (Locked `$d)) { throw 'the admin folder still lets other accounts in' }
+  Write-Host "Made `$d (Administrators + SYSTEM only)."
 }
+# 1b. (T-036) the T-033 admin folder C:\ProgramData\HomeHub: ONLY when this set-up made it (our marker + admin-only ACL)
+#     its state moves here and the files we made there go; the folder itself goes only when nothing else is left. A
+#     HomeHub folder without our marker (the old hub's data) is never touched.
+`$step = '1b. moving the old admin folder'
+`$old = Join-Path `$pd 'HomeHub'
+if ((Test-Path -LiteralPath `$old) -and (Locked `$old) -and (Test-Path -LiteralPath (Join-Path `$old `$mark))) {
+  foreach (`$f in @('trust.json', 'platform.json', 'update.json', 'projects.json', 'accepted.log', 'actions.json')) {
+    `$src = Join-Path `$old `$f
+    if ((Test-Path -LiteralPath `$src) -and -not (Test-Path -LiteralPath (Join-Path `$d `$f))) { Copy-Item -LiteralPath `$src -Destination (Join-Path `$d `$f) }
+  }
+  foreach (`$f in @('homehub.py', 'homehub.py.prev', 'homehub.py.new', 'trust.json', 'trust.json.tmp', 'platform.json', 'platform.json.tmp', 'update.json', 'update.json.tmp', 'projects.json', 'projects.json.tmp', 'accepted.log', 'admin.json', 'update_failed', 'selftest_tries', `$mark)) {
+    Remove-Item -LiteralPath (Join-Path `$old `$f) -Force -ErrorAction SilentlyContinue
+  }
+  Get-ChildItem -LiteralPath `$old -Force -Filter 'tailscale-*.key' | Remove-Item -Force -ErrorAction SilentlyContinue
+  if (@(Get-ChildItem -LiteralPath `$old -Force).Count -eq 0) { Remove-Item -LiteralPath `$old -Force; Write-Host "Moved the old admin folder `$old here and removed it." }
+  else { Write-Host "Moved the admin state from `$old; that folder still holds files this set-up didn't make, so it stays (look at it yourself)." }
+} elseif (Test-Path -LiteralPath `$old) { Write-Host "(`$old wasn't made by this set-up: left alone.)" }
+# 1c. (T-037) the inbox (you may only ADD a file: your helper hands on the actions you signed) and the outbox (you may
+#     only READ it: the admin copy's result words). Nothing in them is trusted: the admin copy checks every action.
+#     OWNER RIGHTS (S-1-3-4) = write only: as the owner of a file he made there he gets no read / no change of its ACL.
+`$step = '1c. the inbox and outbox'
+foreach (`$b in @('inbox', 'outbox')) {
+  `$bp = Join-Path `$d `$b
+  if (-not (Test-Path -LiteralPath `$bp)) { New-Item -ItemType Directory -Path `$bp | Out-Null }
+  if ((Get-Item -LiteralPath `$bp -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "`$bp is a link" }
+}
+& `$icacls (Join-Path `$d 'inbox') /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*${me}:(WD)' '*${me}:(OI)(IO)(W)' '*S-1-3-4:(OI)(IO)(W)'; Must 'icacls inbox'
+& `$icacls (Join-Path `$d 'outbox') /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*${me}:(OI)(CI)(RX)'; Must 'icacls outbox'
 # 2. winget by its package folder (admin-owned), never the per-user alias
+`$step = '2. winget'
 `$wg = Join-Path (Get-AppxPackage Microsoft.DesktopAppInstaller).InstallLocation 'winget.exe'
 if (-not `$wg.StartsWith((Join-Path `$pf 'WindowsApps') + '\') -or -not (Test-Path -LiteralPath `$wg)) { throw 'winget not found in its system folder' }
-# 3. the all-users Python (Program Files) for the admin copy
-`$py = Join-Path `$pf 'Python312\python.exe'
-if (-not (Test-Path -LiteralPath `$py)) {
-  & `$wg install --id $PyId --scope machine --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --source winget; Must 'Python for all users'
+# 3. the all-users Python (Program Files) for the admin copy: the newest Python3NN there (3.9+). T-036: a Python 3.12
+#    installed for you alone blocks the all-users 3.12 (winget fails); then Python 3.13 for all users, which can sit
+#    next to it; if that fails too, the window says what to do.
+`$step = '3. Python for all users'
+function AllPy {
+  `$best = `$null
+  foreach (`$x in @(Get-ChildItem -LiteralPath `$pf -Directory -Filter 'Python3*' -ErrorAction SilentlyContinue)) {
+    if (`$x.Name -match '^Python3([0-9]{1,2})$' -and [int]`$Matches[1] -ge 9 -and (Test-Path -LiteralPath (Join-Path `$x.FullName 'python.exe'))) {
+      if (-not `$best -or [int]`$Matches[1] -gt `$best.v) { `$best = @{ v = [int]`$Matches[1]; exe = (Join-Path `$x.FullName 'python.exe') } }
+    }
+  }
+  if (`$best) { return `$best.exe } else { return '' }
 }
+`$py = AllPy
+if (-not `$py) {
+  & `$wg install --id $PyId --scope machine --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --source winget
+  if (`$LASTEXITCODE -ne 0) {
+    Write-Host "Python 3.12 for all users didn't install (winget said `$LASTEXITCODE)."
+    if (Test-Path -LiteralPath '$userPy') { Write-Host 'A Python 3.12 installed for you alone is here and blocks it. Trying Python 3.13 for all users (it sits next to it) ...' }
+    & `$wg install --id Python.Python.3.13 --scope machine --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --source winget
+  }
+  `$py = AllPy
+  if (-not `$py) { throw "Python for all users didn't install. Fix: Settings -> Apps -> Installed apps -> uninstall the Python 3.12 that was installed for you alone, run this onboarding line again (it installs Python for all users), then run: python %APPDATA%\homehub-helper\homehub.py autostart" }
+}
+Write-Host "OK: Python for all users: `$py"
 # 4. the admin copy: copied in, THEN its hash checked in the admin-only folder
+`$step = '4. the admin copy'
 `$c = Join-Path `$d 'homehub.py'
 Copy-Item -LiteralPath '$hf' -Destination `$c -Force
 if ((Get-FileHash -Algorithm SHA256 -LiteralPath `$c).Hash -ne '$HelperSha') { Remove-Item -LiteralPath `$c -Force; throw 'hash mismatch: the admin copy was NOT made' }
 & `$icacls `$c /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F'; Must 'icacls (admin copy)'
 if (-not (Locked `$c)) { throw 'the admin copy still lets other accounts in' }
-# 5. the admin copy pins the approval keys itself (you type the org's name here), then shows what waits (typed yes)
-& `$py -I `$c admin-setup '--approver=$Approver' '--keys=$Keys'; Must 'pinning the approval keys for the admin copy'
+# 5. the admin copy pins the approval keys itself (you type the org's name here) + this machine's id, then shows what
+#    waits (typed yes)
+`$step = '5. confirming the machine id of this computer'
+# review of 4eb47f1: the id the admin copy takes signed actions for is never taken silently - you type it here
+if ('$mid') {
+  Write-Host "The admin copy will take only actions you sign for the machine id '$mid' (from $(if ($Machine) { 'the set-up line' } else { "your helper's config" }))."
+  if ((Read-Host "Type that machine id to confirm it") -cne '$mid') { throw "the machine id wasn't confirmed: nothing more was set up" }
+} else { throw "this computer's machine id isn't known: make the line again on your approval page" }
+`$step = '5. pinning your approval keys for the admin copy'
+& `$py -I `$c admin-setup '--approver=$Approver' '--keys=$Keys' '--machine=$mid'; Must 'pinning the approval keys for the admin copy'
+`$step = '5. admin items'
 & `$py -I `$c admin
+# 5a. (T-037) the admin-only task: the admin copy's own loop, as SYSTEM, at every start; restarted after a failure.
+#     Its program, its file and the task itself can only be changed by admins.
+`$step = '5a. the admin task'
+Import-Module ScheduledTasks
+`$act = New-ScheduledTaskAction -Execute `$py -Argument ('-I "' + `$c + '" admin-service')
+`$trg = New-ScheduledTaskTrigger -AtStartup
+`$who = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+`$set = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+Register-ScheduledTask -TaskName '$AdminTask' -Action `$act -Trigger `$trg -Principal `$who -Settings `$set -Force | Out-Null
+Stop-ScheduledTask -TaskName '$AdminTask' -ErrorAction SilentlyContinue
+Start-ScheduledTask -TaskName '$AdminTask'
+Write-Host "OK: the task '$AdminTask' runs the admin copy (it takes only actions you sign)."
 # 5b. (T-034) Tailscale signs in with the auth key from Bitwarden. The user's file is opened ONCE, never through a
 #     link (FILE_FLAG_OPEN_REPARSE_POINT; a link, a folder, a second hard link or > 512 bytes = not used) and deleted
 #     by that same handle (DELETE_ON_CLOSE); the key must look like one (tskey-...); Tailscale reads it from a copy
 #     in the admin-only folder (--auth-key=file:, never on a command line), deleted at once, whatever happens.
+`$step = '5b. Tailscale sign-in'
 `$tk = '$tk'
 if (`$tk) {
   `$kt = Join-Path `$d ('tailscale-' + [guid]::NewGuid().ToString('N') + '.key')
@@ -255,48 +384,74 @@ public static class HHKey {
     }
   } finally { `$key = ''; Remove-Item -LiteralPath `$kt -Force -ErrorAction SilentlyContinue }
 }
-# 6. sshd: key only
-Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
-Start-Service sshd
+# 6. sshd: key only. T-036: Automatic BEFORE Start (a Disabled service - e.g. from the old hub - can't start); every
+#    step safe to run again
+`$step = '6. SSH (OpenSSH server)'
+if ((Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0').State -ne 'Installed') { Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null }
 Set-Service -Name sshd -StartupType Automatic
-`$cfg = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ssh\sshd_config'
+Start-Service sshd
+`$cfg = Join-Path `$pd 'ssh\sshd_config'
 `$lines = Get-Content -LiteralPath `$cfg | Where-Object { `$_ -notmatch '^\s*(PasswordAuthentication|KbdInteractiveAuthentication|PubkeyAuthentication|PermitEmptyPasswords)\b' }
 Set-Content -LiteralPath `$cfg -Value (@('PasswordAuthentication no', 'KbdInteractiveAuthentication no', 'PubkeyAuthentication yes', 'PermitEmptyPasswords no') + `$lines) -Encoding ascii
 `$k = (Get-Content -Raw -LiteralPath '$kf').Trim()
-`$ak = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ssh\administrators_authorized_keys'
+`$ak = Join-Path `$pd 'ssh\administrators_authorized_keys'
 if (`$k) {
   if (`$k -notmatch '^(ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/]{60,200}={0,2}( [A-Za-z0-9._@-]{1,64})?$') { throw 'not a public key' }
-  Add-Content -LiteralPath `$ak -Value `$k -Encoding ascii
+  `$have = if (Test-Path -LiteralPath `$ak) { @(Get-Content -LiteralPath `$ak | ForEach-Object { (`$_ -split '\s+')[0..1] -join ' ' }) } else { @() }
+  if (((`$k -split '\s+')[0..1] -join ' ') -in `$have) { Write-Host 'OK: that phone key is already allowed.' }
+  else { Add-Content -LiteralPath `$ak -Value `$k -Encoding ascii; Write-Host 'Added your phone key.' }
 }
 if (Test-Path -LiteralPath `$ak) { & `$icacls `$ak /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' /C; Must 'icacls administrators_authorized_keys' }
-# 7. the firewall: port 22 only on the Tailscale interface, only from Tailscale addresses
+# 7. the firewall: port 22 only on the Tailscale interface, only from Tailscale addresses (a rule that exists = set
+#    to exactly that, never a second one)
+`$step = '7. the firewall rule'
 Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
-Remove-NetFirewallRule -Name 'HomeHub-SSH-Tailscale' -ErrorAction SilentlyContinue
-if (-not (Get-NetAdapter -Name 'Tailscale' -ErrorAction SilentlyContinue)) { Restart-Service sshd; exit 3 }
-New-NetFirewallRule -Name 'HomeHub-SSH-Tailscale' -DisplayName 'HomeHub SSH (Tailscale only)' -Direction Inbound -Protocol TCP -LocalPort 22 -InterfaceAlias 'Tailscale' -RemoteAddress $TailscaleNet -Action Allow
+if (-not (Get-NetAdapter -Name 'Tailscale' -ErrorAction SilentlyContinue)) {
+  Restart-Service sshd
+  Write-Host 'Tailscale is not up yet (no Tailscale network here), so SSH stays closed for now. The admin task works without it.'
+  Done 3
+}
+if (Get-NetFirewallRule -Name 'HomeHub-SSH-Tailscale' -ErrorAction SilentlyContinue) {
+  Set-NetFirewallRule -Name 'HomeHub-SSH-Tailscale' -Enabled True -Direction Inbound -Protocol TCP -LocalPort 22 -InterfaceAlias 'Tailscale' -RemoteAddress $TailscaleNet -Action Allow
+  Write-Host 'OK: the firewall rule HomeHub-SSH-Tailscale was there (set again to Tailscale only).'
+} else {
+  New-NetFirewallRule -Name 'HomeHub-SSH-Tailscale' -DisplayName 'HomeHub SSH (Tailscale only)' -Direction Inbound -Protocol TCP -LocalPort 22 -InterfaceAlias 'Tailscale' -RemoteAddress $TailscaleNet -Action Allow | Out-Null
+}
 Restart-Service sshd
+Write-Host 'All done.'
+Done 0
+} catch {
+  Write-Host ''
+  Write-Host "FAILED at step `$step" -ForegroundColor Red
+  Write-Host `$_.Exception.Message -ForegroundColor Red
+  Write-Host 'Nothing after that step ran. Fix what it says, then run the onboarding line again (every step is safe to repeat).'
+  Done 1
+}
 "@
       $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($admin))
       $ps = Join-Path ([Environment]::SystemDirectory) "WindowsPowerShell\v1.0\powershell.exe"
       try {
         $p = Start-Process -FilePath $ps -Verb RunAs -Wait -PassThru -ArgumentList @("-NoProfile", "-EncodedCommand", $enc)
         if ($p.ExitCode -eq 0) {
-          Say "Done: the admin copy is in place; SSH is key only, only on the Tailscale network. From your phone:"
+          Say "Done: the admin copy and its task are in place; SSH is key only, only on the Tailscale network."
+          Say "Actions (pause NordVPN, admin items, helper update / restart): your hub -> Projects -> this machine ->"
+          Say "Send an action, signed on your approval page. SSH fallback from your phone:"
           Say "  ssh $env:USERNAME@<this computer's Tailscale name>, then:"
-          Say "  `"$(Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Python312\python.exe')`" -I `"$adminCopy`" admin"
+          Say "  `"<the all-users Python>`" -I `"$adminCopy`" admin"
         } elseif ($p.ExitCode -eq 4) {
-          Say "STOPPED: $(Join-Path $pd 'HomeHub') already exists and this set-up didn't make it. Nothing was changed."
+          Say "STOPPED: $adminDir already exists and this set-up didn't make it. Nothing was changed."
           Say "Remove that folder yourself (as admin), then run this line again."
         } elseif ($p.ExitCode -eq 3) {
-          Say "The admin copy is in place, but Tailscale isn't installed or up yet, so SSH stays closed. Sign in to"
-          Say "Tailscale (the admin step installs it), then run this line again to open SSH on the Tailscale network."
-        } else { Say "NOT finished (Windows said no or a step failed; the window showed which). Run this line again." }
+          Say "The admin copy and its task are in place, but Tailscale isn't up yet, so SSH stays closed. Sign in to"
+          Say "Tailscale, then run this line again to open SSH on the Tailscale network."
+        } else { Say "NOT finished: the admin window named the step that failed. Run this line again after fixing it." }
       } catch { Say "NOT set up (the Windows prompt was declined)." }
     }
   }
   Clear-TsKey
-} else {
-  Say "Admin OKs over SSH: `"$(Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Python312\python.exe')`" -I `"$adminCopy`" admin"
+} elseif (-not $NoSsh) {
+  Say "The admin step is set up. Actions: your hub -> Projects -> this machine -> Send an action. SSH fallback:"
+  Say "  `"<the all-users Python>`" -I `"$adminCopy`" admin"
 }
 } finally { Clear-TsKey }
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
