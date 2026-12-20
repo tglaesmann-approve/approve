@@ -132,6 +132,52 @@ the admin items of your install list; "Take the helper update" = the one you alr
 <p id="x-done" hidden>Signed. Taking you back to your hub...</p>
 </section>
 
+<section id="grant" hidden>
+<h2>Give a standing permission: pause NordVPN</h2>
+<p>Your approval passkey signs ONE permission: your hub (and the AIs you connected to it) may pause NordVPN on exactly
+these computers, within the limits you pick here, until it ends - without asking you each time. Nothing else: every
+other action still needs its own signature. Each computer checks the signature and counts the pauses ITSELF (the hub
+can't widen it); a pause still turns NordVPN back on by itself; every pause is logged and sent to your phone. Revoke
+it any time from the machine's row on your hub (signed here again).</p>
+<dl class="facts">
+<dt>Computers</dt><dd><ul id="g-m" class="xids"></ul>
+<span class="muted small">Names, as the hub named them (unchecked): <span id="g-mn"></span></span></dd>
+</dl>
+<p><label for="g-min">Longest pause, minutes (5 to 240)</label><br>
+<input id="g-min" type="number" min="5" max="240" step="1" value="30" inputmode="numeric"></p>
+<p><label for="g-day">At most this many pauses in 24 hours (1 to 24)</label><br>
+<input id="g-day" type="number" min="1" max="24" step="1" value="3" inputmode="numeric"></p>
+<p><label for="g-tot">At most this many minutes paused in all per 24 hours (5 to 480)</label><br>
+<input id="g-tot" type="number" min="5" max="480" step="1" value="240" inputmode="numeric"></p>
+<p><label for="g-valid">The permission ends after</label><br>
+<select id="g-valid"><option value="1">1 day</option><option value="7" selected>7 days</option>
+<option value="30">30 days</option><option value="90">90 days</option></select></p>
+<p id="g-bad" class="err" role="alert" hidden></p>
+<p><button id="g-go" type="button">Sign the permission with my approval passkey</button></p>
+<p id="g-done" hidden>Signed. Taking you back to your hub...</p>
+</section>
+
+<section id="grv" hidden>
+<h2>Revoke a standing permission</h2>
+<p>Your approval passkey signs the end of permission number <b id="v-g"></b> for these computers. Each computer ends it
+for good when it receives this; the hub stops using it at once.</p>
+<p>It allowed (as your hub says it): <b id="v-what"></b></p>
+<dl class="facts">
+<dt>Computers</dt><dd><ul id="v-m" class="xids"></ul>
+<span class="muted small">Names, as the hub named them (unchecked): <span id="v-mn"></span></span></dd>
+</dl>
+<p id="v-bad" class="err" role="alert" hidden></p>
+<p><button id="v-go" type="button">Sign the revoke with my approval passkey</button></p>
+<p id="v-done" hidden>Signed. Taking you back to your hub...</p>
+<p><b>If you think your hub was broken into</b>, a broken hub could hold this revoke back: ALSO add the number to the
+file <code id="v-fname"></code> in this repository on GitHub (next to approver-key.json; make it if it isn't there).
+Every computer reads it from GitHub within the hour, without the hub. With no file yet, its whole content is:</p>
+<p><textarea id="v-file" rows="2" readonly></textarea></p>
+<p class="muted small">With a file already there, add the number inside the brackets after "revoked", separated by a
+comma, e.g. {"v": 1, "revoked": [111, 222]}. "since": a time (unix seconds) also ends every permission signed before
+it, e.g. {"v": 1, "revoked": [], "since": 1798000000}.</p>
+</section>
+
 <section id="broken" hidden>
 <h2>This link is incomplete or damaged</h2>
 <p class="err">This link is incomplete or damaged. Start again from the project's page on your hub.</p>

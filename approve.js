@@ -27,6 +27,10 @@
   // the FIXED menu: action -> its arguments (whole numbers, [low, high]); a new action only comes with a helper update
   var ACTIONS = { "nord-pause": { minutes: [5, 240] }, "nord-resume": {}, "install-list": {}, "helper-update": {},
     "helper-restart": {} };
+  var GCTX = "homehub-grant-v1";          // T-040: a standing permission (hub + helper: the same bytes)
+  var GRCTX = "homehub-grant-revoke-v1";  // T-040: its revoke
+  var GDAYS = [1, 7, 30, 90];   // fix round: 90 days at most
+  var REVOKED = "approver-revoked.json";   // beside approver-key.json: the computers read it from GitHub hourly
   var HELPER = "homehub_helper.py";
   var ONBOARD = "onboard.ps1";   // T-033: the Windows onboarding package (this repository only, never the hub)
   var TTL = 24 * 3600;
@@ -80,6 +84,15 @@
   function actionChallenge(x) {
     var body = canonical({ action: x.action, args: x.args, exp: x.exp, machines: x.machines.slice().sort(), n: x.n, t: x.t });
     return sha256(enc.encode(XCTX + "\n" + body));
+  }
+  function grantChallenge(g) {
+    var body = canonical({ action: g.action, exp: g.exp, machines: g.machines.slice().sort(), max_minutes: g.max_minutes,
+      max_per_day: g.max_per_day, max_total: g.max_total, n: g.n, t: g.t });
+    return sha256(enc.encode(GCTX + "\n" + body));
+  }
+  function revokeChallenge(r) {
+    var body = canonical({ grant: r.grant, machines: r.machines.slice().sort(), n: r.n, t: r.t });
+    return sha256(enc.encode(GRCTX + "\n" + body));
   }
   function hex(buf) {
     var b = new Uint8Array(buf), s = "";
@@ -213,8 +226,8 @@
     o.t = Number(o.t);
     if (!Number.isSafeInteger(o.n) || !Number.isSafeInteger(o.t)) { return null; }
     // display names: untrusted text, shown only (control characters out, cut short)
-    o.mn = String(q.get("mn") || "").replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g, "").slice(0, 60);
-    o.pn = String(q.get("pn") || "").replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g, "").slice(0, 80);
+    o.mn = String(q.get("mn") || "").replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "").slice(0, 60);
+    o.pn = String(q.get("pn") || "").replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "").slice(0, 80);
     return o;
   }
 
@@ -272,9 +285,9 @@
   // ---------------------------------------------------------------- 1b. a signed action (T-037)
   // #act=1&m=<id>[,<id>...]&mn=<names>: the ids and names come from the hub's link (untrusted: shapes checked, names
   // only shown); the owner picks the action HERE from the fixed menu
-  function askedAction() {
+  function askedAction(any) {
     var q = new URLSearchParams(String(location.hash || "").replace(/^#/, ""));
-    if (q.get("act") !== "1") { return null; }
+    if (q.get("act") !== "1" && !any) { return null; }
     var ms = String(q.get("m") || "").split(",");
     if (!ms.length || ms.length > 10 || !ms.every(function (x) { return SHAPES.m.test(x); }) ||
         new Set(ms).size !== ms.length) { return null; }
@@ -325,6 +338,81 @@
     });
   }
 
+  // ---------------------------------------------------------------- 1c. a standing permission (T-040)
+  // #grant=1&m=<ids>&mn=<names>: "the hub may pause NordVPN on these computers" - the owner picks the limits HERE;
+  // #grevoke=1&g=<n>&m=<ids>: sign the revoke of exactly that permission
+  function askedGrant() {
+    var q = new URLSearchParams(String(location.hash || "").replace(/^#/, ""));
+    var x = q.get("grant") === "1" ? askedAction(true) : null;
+    if (q.get("grevoke") === "1") {
+      x = askedAction(true);
+      var g = String(q.get("g") || "");
+      if (!x || !SHAPES.n.test(g) || !Number.isSafeInteger(Number(g))) { return null; }
+      x.revoke = Number(g);
+      // what it allowed, as the hub says (untrusted: whole numbers only, shown as text)
+      x.info = ["mm", "k", "tot", "exp"].map(function (k) { var v = String(q.get(k) || ""); return /^[0-9]{1,12}$/.test(v) ? Number(v) : null; });
+    }
+    return x;
+  }
+
+  function showGrant(x, keys) {
+    var rv = x.revoke !== undefined;
+    $(rv ? "grv" : "grant").hidden = false;
+    var pre = rv ? "v-" : "g-";
+    x.machines.forEach(function (id) { var li = document.createElement("li"); li.textContent = id; $(pre + "m").appendChild(li); });
+    $(pre + "mn").textContent = x.mn || "(none)";
+    if (rv) {
+      $("v-g").textContent = String(x.revoke);
+      var i = x.info;
+      $("v-what").textContent = i[0] !== null && i[1] !== null ? "Pause NordVPN up to " + i[0] + " min, " + i[1] +
+        " times and " + (i[2] || "?") + " minutes in all per 24 hours" +
+        (i[3] ? ", until " + new Date(i[3] * 1000).toLocaleString() : "") : "(the hub didn't say)";
+      $("v-file").value = JSON.stringify({ v: 1, revoked: [x.revoke] });
+      $("v-fname").textContent = REVOKED;
+    }
+    var bad = $(pre + "bad"), go = $(pre + "go");
+    if (!keys) {
+      say(bad, "approver-key.json isn't in this repository yet (or isn't right): make the approval passkeys first.");
+      go.disabled = true;
+      return;
+    }
+    go.addEventListener("click", function () {
+      say(bad, "");
+      var n = Date.now(), t = Math.floor(n / 1000), req, ch, frag;
+      if (rv) {
+        req = { machines: x.machines, grant: x.revoke, n: n, t: t };
+        ch = revokeChallenge(req);
+        frag = function (a) { return "#v=" + b64u(enc.encode(JSON.stringify({ v: 1, machines: req.machines,
+          grant: req.grant, n: req.n, t: req.t, a: a }))); };
+      } else {
+        var mm = Number($("g-min").value), k = Number($("g-day").value), days = Number($("g-valid").value);
+        var tot = Number($("g-tot").value);
+        if (!Number.isInteger(mm) || mm < 5 || mm > 240) { say(bad, "Minutes: a whole number from 5 to 240."); return; }
+        if (!Number.isInteger(k) || k < 1 || k > 24) { say(bad, "Times in 24 hours: a whole number from 1 to 24."); return; }
+        if (!Number.isInteger(tot) || tot < 5 || tot > 480 || tot < mm) {
+          say(bad, "Minutes in all per 24 hours: a whole number from 5 to 480, at least the longest pause."); return;
+        }
+        if (GDAYS.indexOf(days) < 0) { days = 7; }
+        req = { machines: x.machines, action: "nord-pause", max_minutes: mm, max_per_day: k, max_total: tot, n: n, t: t,
+          exp: t + days * 86400 };
+        ch = grantChallenge(req);
+        frag = function (a) { return "#g=" + b64u(enc.encode(JSON.stringify({ g: 1, machines: req.machines,
+          action: req.action, max_minutes: req.max_minutes, max_per_day: req.max_per_day, max_total: req.max_total,
+          n: req.n, t: req.t,
+          exp: req.exp, a: a }))); };
+      }
+      go.disabled = true;
+      ch.then(function (c) { return assertWith(keys, c); }).then(function (a) {
+        $(pre + "done").hidden = false;
+        location.assign(keys.hub + BACK + frag(a));
+      }).catch(function (e) {
+        go.disabled = false;
+        say(bad, e && e.message && e.message.indexOf("approval passkey") >= 0 ? e.message :
+            "Not signed (the passkey was cancelled or didn't answer). Nothing was sent.");
+      });
+    });
+  }
+
   // ---------------------------------------------------------------- 2. make the approval passkey
   function setup(keys) {
     if (keys) {
@@ -355,7 +443,7 @@
       } }).then(function (cred) {
         var pin = pinFrom(cred.rawId, cred.response.attestationObject);
         var list = (keys ? keys.keys : []).concat([pin]);
-        var file = { v: 1, rp: host, origin: location.origin, hub: hub, keys: list };
+        var file = { v: 1, rp: host, origin: location.origin, hub: hub, keys: list };   // revokes: approver-revoked.json
         $("s-json").value = JSON.stringify(file, null, 1) + "\n";
         return fingerprint(pin);
       }).then(function (fp) {
@@ -514,8 +602,11 @@
     window.addEventListener("hashchange", function () { location.reload(); });
     Promise.all([loadKeys(), loadHelper(), loadOnboard()]).then(function (got) {
       var keys = got[0], helper = got[1], ob = got[2];
-      var o = asked(), x = askedAction();
-      if (x) {   // T-037: a signed action from the fixed menu
+      var o = asked(), x = askedAction(), g = askedGrant();
+      if (g) {   // T-040: a standing permission (or its revoke)
+        showGrant(g, keys);
+        if (!window.PublicKeyCredential) { $(g.revoke !== undefined ? "v-go" : "g-go").disabled = true; }
+      } else if (x) {   // T-037: a signed action from the fixed menu
         showAction(x, keys);
         if (!window.PublicKeyCredential) { $("x-go").disabled = true; }
       } else if (window.HHReview && window.HHReview.isReview(frag)) {   // T-032: review a change, then authorize it

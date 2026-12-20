@@ -101,8 +101,8 @@ import urllib.parse
 import urllib.request
 
 VERSION = 1              # the signed message format (homehub/machines.py)
-HELPER_VERSION = 8       # this file's own version: a signed update must name a HIGHER one (no downgrade)
-HELPER_DATE = "2026-12-19"
+HELPER_VERSION = 9       # this file's own version: a signed update must name a HIGHER one (no downgrade)
+HELPER_DATE = "2026-12-20"
 MAX_ANSWER = 256 * 1024   # the hub caps its answers below this (homehub/machines.py MAX_ANSWER)
 NAMESPACE = "homehub-machine"
 REPORT_KEYS = ("python", "git", "github_login", "claude_installed", "claude_signed_in", "projects_folder")
@@ -876,6 +876,10 @@ def refresh(p: dict, trust: dict) -> tuple:
     out = []
     trust = {**trust, "pins": keep}
     save_trust(p, trust, ok_at=time.time())   # GitHub confirmed the key file just now (last_ok)
+    try:   # T-040 fix round: revoked standing permissions, from GitHub (the hub can't hide them)
+        _save_private(os.path.join(p["dir"], "revoked.json"), fetch_revoked(trust["src"]))
+    except GitHubDown:
+        pass   # keep what was known
     if gone:
         _log(p, f"approval key(s) dropped (no longer in {KEY_FILE} on GitHub): {', '.join(gone)}")
         out.append(f"Dropped {len(gone)} approval key(s) no longer listed in {KEY_FILE} on GitHub: "
@@ -1284,7 +1288,16 @@ def _dry_round() -> bool:
     except Refused as e:
         if e.why != "key":
             return False
-    if len(action_challenge(["m"], "nord-resume", {}, 1, 1, 2)) != 32:
+    if len(action_challenge(["m"], "nord-resume", {}, 1, 1, 2)) != 32 or len(revoke_challenge(["m"], 1, 1, 1)) != 32:
+        return False
+    try:   # T-040: a standing permission is checked like an action (pinned keys)
+        verify_grant({"machines": ["m"], "action": "nord-pause", "max_minutes": 30, "max_per_day": 3, "max_total": 60,
+                      "n": 1, "t": 1, "exp": 2, "a": a}, sample, "m", [])
+        return False
+    except Refused as e:
+        if e.why != "key":
+            return False
+    if "start" not in nord_backstop_args() or nord_state() and os.name != "nt":
         return False
     load_platform(p)
     if clean_install_list(b'{"v":1,"packages":[{"id":"Git.Git","source":"winget","version":"2.0","admin":false,'
@@ -2777,7 +2790,7 @@ ACTION_PARTS = {"nord-pause": ("user", "admin"), "nord-resume": ("user", "admin"
 ACTION_TTL = 24 * 3600
 ACTION_WORDS = ("done", "paused", "resumed", "installed", "nothing", "restarting", "not-here", "no-admin", "failed",
                 "hold", "key", "binding", "origin", "uv", "signature", "old", "expired", "stale", "machine", "action",
-                "shape", "untested", "busy")
+                "shape", "untested", "busy", "cap", "revoked", "nord-updating")   # T-040
 POLL = 50                       # seconds the hub may hold the long-poll (homehub/machines.py POLL_MAX)
 POLL_BACKOFF = (10, 300)        # seconds: a network error waits 10, doubling to 5 minutes
 ACTION_MAX_RESULTS = 40
@@ -2827,6 +2840,184 @@ def verify_action(act: object, trust: dict, machine: str, last: int, now: float 
     return {"action": action, "args": {k: int(v) for k, v in args.items()}, "n": n, "exp": exp}
 
 
+# T-040: a STANDING PERMISSION the owner signs once on his approval page: "the hub may pause NordVPN on these computers
+# up to max_minutes, at most max_per_day times in 24 h, until exp" (exp up to GRANT_TTL). Under it the hub queues a
+# pause with NO signature of its own ({id, grant, minutes}); THIS file checks the grant with the pinned keys and
+# enforces the minutes, the count (its own, per 24 h), the expiry and the signed revokes itself - the hub can't widen
+# it. Only nord-pause: every other action still needs its own signature. A pause still ends by itself.
+GRANT_CTX = "homehub-grant-v1"            # homehub/machines.py + approve.js: the same bytes
+GRANT_REVOKE_CTX = "homehub-grant-revoke-v1"
+GRANT_ACTIONS = ("nord-pause",)
+GRANT_TTL = 90 * 86400                    # fix round: at most 90 days
+GRANT_PER_DAY = (1, 24)
+GRANT_TOTAL = (5, 480)                    # fix round: minutes paused in all per 24 h (each copy counts them itself)
+GP_MARGIN = 10000                         # a pause number may be at most this far above the newest one taken here
+GIDS_KEEP = 200                           # pause numbers kept per permission (an older one = "old")
+REVOKE_FILE = "approver-revoked.json"     # fix round: revokes the hub can't hide (beside approver-key.json)
+MAX_REVOKE_FILE = 64 * 1024
+GP_BASE = 2 ** 52                         # the hub numbers pauses under a permission above this (signed n stay below)
+
+
+def grant_challenge(machines: list, action: str, max_minutes: int, max_per_day: int, max_total: int, n: int, t: int,
+                    exp: int) -> bytes:
+    body = json.dumps({"action": action, "exp": exp, "machines": sorted(machines), "max_minutes": max_minutes,
+                       "max_per_day": max_per_day, "max_total": max_total, "n": n, "t": t}, sort_keys=True,
+                      separators=(",", ":"))
+    return hashlib.sha256((GRANT_CTX + "\n" + body).encode()).digest()
+
+
+def revoke_challenge(machines: list, grant: int, n: int, t: int) -> bytes:
+    body = json.dumps({"grant": grant, "machines": sorted(machines), "n": n, "t": t}, sort_keys=True,
+                      separators=(",", ":"))
+    return hashlib.sha256((GRANT_REVOKE_CTX + "\n" + body).encode()).digest()
+
+
+def _machines_ok(ms: object) -> bool:
+    return isinstance(ms, list) and 0 < len(ms) <= 10 and len(set(ms)) == len(ms) \
+        and all(isinstance(x, str) and _ID.fullmatch(x) for x in ms)
+
+
+def verify_grant(g: object, trust: dict, machine: str, revoked: list, now: float | None = None,
+                 gh: dict | None = None) -> dict:
+    """A relayed standing permission -> {n, max_minutes, max_per_day, max_total, exp}, or Refused(why): exactly the signed
+    fields, THIS machine named, an action of GRANT_ACTIONS, the numbers in range, a pinned approval passkey signed
+    exactly it (UV, the approval page's website), not revoked (a signed revoke this copy took), not expired, signed at
+    most GRANT_TTL before its expiry and not in the future; not listed in approver-revoked.json on GitHub (gh: its
+    revoked numbers + "since" floor; a broken file = every permission refused)."""
+    if not isinstance(g, dict) or set(g) != {"machines", "action", "max_minutes", "max_per_day", "max_total", "n", "t",
+                                             "exp", "a"}:
+        raise Refused("shape")
+    ms, action, mm, k, tot, n, t, exp = (g[x] for x in ("machines", "action", "max_minutes", "max_per_day", "max_total",
+                                                        "n", "t", "exp"))
+    if not _machines_ok(ms) or not _int(n, GP_BASE) or not _int(t, 2 ** 40) or not _int(exp, 2 ** 40) \
+            or not _int(mm, 10 ** 6) or not _int(k, 10 ** 6) or not _int(tot, 10 ** 6):
+        raise Refused("shape")
+    if action not in GRANT_ACTIONS:
+        raise Refused("action")
+    lo, hi = ACTIONS[action]["minutes"]
+    if not lo <= mm <= hi or not GRANT_PER_DAY[0] <= k <= GRANT_PER_DAY[1] \
+            or not GRANT_TOTAL[0] <= tot <= GRANT_TOTAL[1] or mm > tot:
+        raise Refused("shape")
+    if machine not in ms:
+        raise Refused("machine")
+    _answer_ok(g["a"], trust, grant_challenge(ms, action, mm, k, tot, n, t, exp))
+    gh = gh or {}
+    if n in revoked or n in (gh.get("revoked") or []) or t < int(gh.get("since", 0) or 0) or gh.get("broken"):
+        raise Refused("revoked")
+    now = time.time() if now is None else now
+    if not t < exp <= t + GRANT_TTL or t > now + 600:
+        raise Refused("stale")
+    if now > exp:
+        raise Refused("expired")
+    return {"n": n, "max_minutes": mm, "max_per_day": k, "max_total": tot, "exp": exp}
+
+
+def verify_revoke(r: object, trust: dict, machine: str) -> int:
+    """A relayed signed revoke -> the permission's number it ends (Refused otherwise). A revoke never expires."""
+    if not isinstance(r, dict) or set(r) != {"machines", "grant", "n", "t", "a"} or not _machines_ok(r["machines"]) \
+            or not _int(r["grant"], GP_BASE) or not _int(r["n"], 2 ** 53) or not _int(r["t"], 2 ** 40):
+        raise Refused("shape")
+    if machine not in r["machines"]:
+        raise Refused("machine")
+    _answer_ok(r["a"], trust, revoke_challenge(r["machines"], r["grant"], r["n"], r["t"]))
+    return r["grant"]
+
+
+def take_revokes(st: dict, trust: dict | None, machine: str, revokes: object) -> bool:
+    """The signed revokes relayed (untrusted list): each checked; a good one ends its permission HERE for good
+    (st grev; the signed object kept in grevraw to hand to the admin copy). True when one was new."""
+    new = False
+    for r in (revokes if isinstance(revokes, list) else [])[:50]:
+        try:
+            if trust is None:
+                raise Refused("key")
+            gn = verify_revoke(r, trust, machine)
+        except Refused:
+            continue
+        if gn not in st["grev"]:
+            st["grev"] = (st["grev"] + [gn])[-200:]
+            st["grevraw"] = (st["grevraw"] + [r])[-20:]
+            new = True
+    return new
+
+
+def grant_pause_ok(st: dict, e: object, trust: dict | None, machine: str, hold: bool, now: float | None = None,
+                   gh: dict | None = None) -> tuple:
+    """One pause the hub queued under a permission ({id, grant, minutes}) -> (id, minutes) to run, or Refused(why):
+    the permission checked (verify_grant, incl. approver-revoked.json), the minutes within its max, on THIS copy's own
+    count in the last 24 h: fewer than max_per_day pauses and at most max_total minutes paused (a pause inside a pause
+    counts only the minutes it adds), a number not used under this permission (gids, GIDS_KEEP kept: an older one =
+    "old") and at most GP_MARGIN above the newest taken here. Uses it up (gids, gmax, guse) before it runs."""
+    if not isinstance(e, dict) or set(e) != {"id", "grant", "minutes"} or not _int(e["id"], 2 ** 53) \
+            or e["id"] <= GP_BASE or not _int(e["minutes"], 10 ** 6):
+        raise Refused("shape")
+    if e["id"] > st["gmax"] + GP_MARGIN:
+        raise Refused("shape")
+    if trust is None:
+        raise Refused("key")
+    now = time.time() if now is None else now
+    g = verify_grant(e["grant"], trust, machine, st["grev"], now=now, gh=gh)
+    used_ids = st["gids"].get(str(g["n"]), [])
+    if e["id"] in used_ids or len(used_ids) >= GIDS_KEEP and e["id"] < min(used_ids):
+        raise Refused("old")
+    if hold:
+        raise Refused("untested" if UNTESTED else "hold")
+    day = [x for x in st["guse"] if x[0] == g["n"] and now - x[1] < 86400]
+    nd = st.get("nord") or {}
+    left = max(0, int(nd.get("until", 0) or 0) - int(now)) if nd else 0
+    added = -(-max(0, e["minutes"] * 60 - left) // 60)   # minutes this pause adds (a pause inside a pause: the rest)
+    if not ACTIONS["nord-pause"]["minutes"][0] <= e["minutes"] <= g["max_minutes"] or len(day) >= g["max_per_day"] \
+            or sum(x[2] for x in day) + added > g["max_total"]:
+        raise Refused("cap")
+    st["gids"] = {**{k: v for k, v in st["gids"].items() if k != str(g["n"])},
+                  str(g["n"]): (used_ids + [e["id"]])[-GIDS_KEEP:]}
+    if len(st["gids"]) > 50:
+        st["gids"] = dict(list(st["gids"].items())[-50:])
+    st["gmax"] = max(st["gmax"], e["id"])
+    st["guse"] = [x for x in st["guse"] if now - x[1] < 2 * 86400][-200:] + [[g["n"], int(now), int(added)]]
+    return e["id"], e["minutes"]
+
+
+def clean_revoked(d: object) -> dict:
+    """approver-revoked.json -> {revoked [numbers], since}; ValueError unless exactly {v: 1, revoked[, since]}."""
+    if not isinstance(d, dict) or set(d) - {"since"} != {"v", "revoked"} or d["v"] != 1 or isinstance(d["v"], bool) \
+            or not isinstance(d["revoked"], list) or len(d["revoked"]) > 1000 \
+            or not all(_int(x, GP_BASE) for x in d["revoked"]) \
+            or "since" in d and not (_int(d["since"], 2 ** 40) or d["since"] == 0):
+        raise ValueError("revoked")
+    return {"revoked": list(d["revoked"]), "since": int(d.get("since", 0))}
+
+
+def fetch_revoked(src: str) -> dict:
+    """approver-revoked.json from GitHub: {revoked, since}; no such file = nothing revoked; a broken one = {broken}
+    (every permission refused until it is fixed). GitHubDown: keep what was known."""
+    try:
+        raw = _gh_get(f"/repos/{src}/contents/{REVOKE_FILE}", MAX_REVOKE_FILE)
+    except GitHubDown:
+        raise
+    except GitHubGone:
+        return {"revoked": [], "since": 0}
+    except HelperError:
+        return {"revoked": [], "since": 0, "broken": True}
+    try:
+        return clean_revoked(json.loads(raw.decode("utf-8")))
+    except (ValueError, UnicodeDecodeError):
+        return {"revoked": [], "since": 0, "broken": True}
+
+
+def gh_revoked(p: dict) -> dict:
+    """What approver-revoked.json said when GitHub last answered (revoked.json here, 600). Never read = {}."""
+    d = _load_json(os.path.join(p["dir"], "revoked.json"), {})
+    if not isinstance(d, dict):
+        return {"broken": True}
+    if d.get("broken"):
+        return {"broken": True}
+    try:
+        return clean_revoked({"v": 1, "revoked": d.get("revoked", []), "since": d.get("since", 0)})
+    except ValueError:
+        return {"broken": True}
+
+
 def _acts_path(p: dict) -> str:
     return os.path.join(p["dir"], "actions.json")
 
@@ -2845,7 +3036,19 @@ def load_acts(p: dict) -> dict:
            "fwd": [x for x in d.get("fwd") or [] if isinstance(x, str) and len(x) < 40][-100:]
            if isinstance(d.get("fwd"), list) else [],
            "machine": d.get("machine") if isinstance(d.get("machine"), str) and _ID.fullmatch(d.get("machine") or "")
-           else ""}
+           else "",
+           # T-040, standing permissions: gmax (the newest pause number taken), gids {grant n: [pause numbers used]},
+    # guse [[grant n, when, minutes added]],
+           # grev (permission numbers a signed revoke ended), grevraw (those revokes, to hand to the admin copy)
+           "gmax": d.get("gmax") if _int(d.get("gmax"), 2 ** 53) and d["gmax"] >= GP_BASE else GP_BASE,
+           "gids": {k: [x for x in v if _int(x, 2 ** 53)][-GIDS_KEEP:] for k, v in d["gids"].items()
+                    if isinstance(k, str) and k.isdigit() and isinstance(v, list)} if isinstance(d.get("gids"), dict) else {},
+           "guse": [x for x in d.get("guse") or [] if isinstance(x, list) and len(x) == 3 and _int(x[0], 2 ** 53)
+                    and _int(x[1], 2 ** 40) and isinstance(x[2], int) and 0 <= x[2] <= 10 ** 4][-200:]
+           if isinstance(d.get("guse"), list) else [],
+           "grev": [x for x in d.get("grev") or [] if _int(x, 2 ** 53)][-200:] if isinstance(d.get("grev"), list) else [],
+           "grevraw": [x for x in d.get("grevraw") or [] if isinstance(x, dict)][-20:]
+           if isinstance(d.get("grevraw"), list) else []}
     return out
 
 
@@ -2863,16 +3066,84 @@ def _sys32(name: str) -> str:
     return os.path.join(_known_folder(0x25) or r"C:\Windows\System32", name)   # CSIDL_SYSTEM
 
 
-def nord_services() -> dict:
-    """{service: running?} for the NordVPN services that exist here ({} = none / not Windows)."""
+NORD_START_ROUNDS = 30          # T-040: looks (2 s apart) per service while it starts: ~60 s, `sc start` again every 5th
+NORD_SETTLE = 5                 # seconds: both must STILL report RUNNING this long after they did (a crash-on-start)
+NORD_RETRY = 60                 # seconds between two resume attempts of the admin copy (a resume that failed)
+NORD_GUI_WAIT = 30 * 60         # the user part opens the app only once the services run; after this long it opens anyway
+
+
+_NORD_NAME = re.compile(r"[Nn][Oo][Rr][Dd][A-Za-z0-9._-]{0,76}")
+_NORD_LIST = {"at": 0.0, "names": ()}
+
+
+def nord_all() -> tuple:
+    """T-040 (Asus: norddns + NordUpdaterService run too): EVERY service whose name starts with "nord" (sc.exe query
+    type= service state= all; names shape-checked, at most 12), plus the two known ones; asked at most every 10 min."""
+    if os.name != "nt":
+        return ()
+    if time.time() - _NORD_LIST["at"] < 600 and _NORD_LIST["names"]:
+        return _NORD_LIST["names"]
+    c, so, _ = _run([_sys32("sc.exe"), "query", "type=", "service", "state=", "all"], timeout=30)
+    names = nord_names(so if c == 0 else "")
+    _NORD_LIST.update(at=time.time(), names=names)
+    return names
+
+
+def nord_names(sc_out: str) -> tuple:
+    """The Nord services in `sc query` output + the two known ones (pure: tested). Never the updater (it installs
+    Nord's drivers; T-040, owner): it is neither stopped nor started here."""
+    found = [m.group(1) for m in re.finditer(r"^SERVICE_NAME:\s*(\S+)\s*$", sc_out, re.M) if _NORD_NAME.fullmatch(m.group(1))]
+    return tuple(x for x in dict.fromkeys(list(NORD_SERVICES) + found) if "updat" not in x.lower())[:12]
+
+
+def nord_busy() -> bool:
+    """T-040 (Asus 2026-12-20: NordUpdaterService was installing new Threat Protection drivers while nordvpn-service
+    crashed): Nord is updating = Windows Installer (msiexec.exe) or a Nord setup / installer process runs, or the
+    updater service is starting / stopping. Then a pause is refused ("nord-updating"; ask again later)."""
+    if os.name != "nt":
+        return False
+    c, so, _ = _run([_sys32("tasklist.exe"), "/FO", "CSV", "/NH"], timeout=30)
+    c2, so2, _ = _run([_sys32("sc.exe"), "query", "NordUpdaterService"], timeout=20)
+    return nord_busy_from(so if c == 0 else "", so2 if c2 == 0 else "")
+
+
+def nord_busy_from(tasks: str, updater: str) -> bool:
+    """nord_busy's reading of `tasklist /FO CSV /NH` and `sc query NordUpdaterService` (pure: tested)."""
+    for name in re.findall(r'^"([^"]{1,100})"', tasks, re.M):
+        x = name.lower()
+        if x == "msiexec.exe" or x.startswith("nord") and ("setup" in x or "install" in x):
+            return True
+    return bool(re.search(r"STATE\s*:\s*\d+\s+(START|STOP)_PENDING", updater))
+
+
+def nord_order(names: object) -> list:
+    """The start order (T-040, VERIFY on the Asus): nordvpn-service first, the others (DNS, updater, ...) by name,
+    nordsec-threatprotection-service last; stopping = the reverse."""
+    names = [x for x in names if isinstance(x, str) and _NORD_NAME.fullmatch(x)] if isinstance(names, (list, tuple)) else []
+    first = [x for x in names if x == NORD_SERVICES[0]]
+    last = [x for x in names if x == NORD_SERVICES[1]]
+    return first + sorted(set(names) - set(first) - set(last)) + last
+
+
+def nord_state(names: object = None) -> dict:
+    """{service: its STATE word (RUNNING, STOPPED, START_PENDING, ...)} as `sc query` says it, for these services
+    (default: the two known ones) that exist here; a query that failed for another reason than "no such service" =
+    '' ({} = none / not Windows)."""
     if os.name != "nt":
         return {}
     out = {}
-    for svc in NORD_SERVICES:
+    for svc in (NORD_SERVICES if names is None else names):
         c, so, _ = _run([_sys32("sc.exe"), "query", svc], timeout=20)
-        if c == 0:
-            out[svc] = "RUNNING" in so
+        if c == 1060:   # ERROR_SERVICE_DOES_NOT_EXIST
+            continue
+        m = re.search(r"STATE\s*:\s*\d+\s+([A-Z_]+)", so) if c == 0 else None
+        out[svc] = m.group(1) if m else ""
     return out
+
+
+def nord_services(names: object = None) -> dict:
+    """{service: running?} for these NordVPN services (default: the two known ones) that exist here."""
+    return {k: v == "RUNNING" for k, v in nord_state(names).items()}
 
 
 def nord_app() -> str:
@@ -2906,22 +3177,49 @@ def nord_start_app() -> bool:
 
 
 def nord_set_services(on: bool) -> bool:
-    """Stop (on=False) or start the NordVPN services; True when every one that exists ends in the wanted state."""
-    have = nord_services()
-    for svc in have:
-        _run([_sys32("sc.exe"), "start" if on else "stop", svc], timeout=60)
+    """Stop (on=False) the NordVPN services; True when every one that exists ends stopped. on=True =
+    nord_start_verified (T-040)."""
+    if on:
+        return nord_start_verified()
+    have = nord_services(nord_all())
+    for svc in reversed(nord_order([k for k, v in have.items() if v])):
+        _run([_sys32("sc.exe"), "stop", svc], timeout=60)
     for _ in range(15):
-        now = nord_services()
-        if all(v == on for v in now.values()):
+        now = nord_services(list(have))
+        if all(v is False for v in now.values()):
             return True
         _sleep(2)
     return False
 
 
-def nord_start_types() -> dict:
+def nord_start_verified(want: object = None) -> bool:
+    """T-040 (Asus 2026-12-20: "resumed" was said while both stayed Stopped): start nordvpn-service FIRST, then
+    nordsec-threatprotection-service, each by `sc start` (again every 10 s while it still says STOPPED or doesn't
+    answer) and looked at until it reports RUNNING (~60 s each); then BOTH must still report RUNNING NORD_SETTLE
+    seconds later. want = EXACTLY the services that ran before the pause (recorded; default the two known ones),
+    in nord_order. A service that doesn't exist here is left out. True only when verified."""
+    names = [s for s in nord_order(NORD_SERVICES if want is None else want) if s in nord_state([s])]
+    if not names:
+        return True
+    for svc in names:   # the fixed order: the VPN service before Threat Protection
+        for i in range(NORD_START_ROUNDS):
+            st = nord_state([svc]).get(svc, "")
+            if st == "RUNNING":
+                break
+            if i % 5 == 0 and st in ("STOPPED", ""):
+                _run([_sys32("sc.exe"), "start", svc], timeout=60)
+            _sleep(2)
+        else:
+            return False
+    _sleep(NORD_SETTLE)
+    now = nord_state(names)
+    return all(now.get(s) == "RUNNING" for s in names)
+
+
+def nord_start_types(names: object = None) -> dict:
     """{service: "auto" | "demand" | "disabled" | ...} (sc.exe qc), recorded at pause time."""
     out = {}
-    for svc in NORD_SERVICES:
+    for svc in (NORD_SERVICES if names is None else names):
         c, so, _ = _run([_sys32("sc.exe"), "qc", svc], timeout=20)
         m = re.search(r"START_TYPE\s*:\s*\d+\s+([A-Z_]+)", so) if c == 0 else None
         if m:
@@ -2932,22 +3230,30 @@ def nord_start_types() -> dict:
 NORD_TASK = "HomeHub NordVPN resume"   # the one-shot SYSTEM task: sc.exe start at the pause's end, no Python needed
 
 
-def nord_backstop(p: dict, until: int) -> bool:
+def nord_backstop_args(names: object = None) -> str:
+    """The one-shot task's cmd.exe arguments (T-040): six rounds of `sc start` (the VPN service first), ~15 s apart
+    (ping as the wait: timeout.exe needs a console a task doesn't have); a service already running just says so."""
+    sc, ping = _sys32("sc.exe"), _sys32("PING.EXE")
+    one = " & ".join(f'"{sc}" start {svc}' for svc in nord_order(NORD_SERVICES if names is None else names))
+    return f'/c for /l %i in (1,1,6) do @({one} & "{ping}" -n 16 127.0.0.1 >NUL)'
+
+
+def nord_backstop(p: dict, until: int, names: object = None) -> bool:
     """At pause time (admin copy): a one-shot task as SYSTEM that starts both services at the end time even if this
-    helper is gone (cmd.exe + sc.exe by their System32 paths; the XML in the admin-only folder; the time in ISO form,
-    no locale)."""
+    helper is gone (cmd.exe + sc.exe by their System32 paths, retried for ~90 s; the XML in the admin-only folder; the
+    time in ISO form, no locale)."""
     if os.name != "nt":
         return False
     at = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(until + 30))
-    args = " & ".join(f'"{_sys32("sc.exe")}" start {svc}' for svc in NORD_SERVICES)
     xml = ('<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" '
            'xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Triggers><TimeTrigger>'
            f'<StartBoundary>{at}</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers><Principals>'
            '<Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal>'
            '</Principals><Settings><StartWhenAvailable>true</StartWhenAvailable><DisallowStartIfOnBatteries>false'
-           '</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries></Settings>'
+           '</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>'
+           '<ExecutionTimeLimit>PT10M</ExecutionTimeLimit></Settings>'
            f'<Actions Context="Author"><Exec><Command>{_xml(_sys32("cmd.exe"))}</Command>'
-           f'<Arguments>/c {_xml(args)}</Arguments></Exec></Actions></Task>')
+           f'<Arguments>{_xml(nord_backstop_args(names))}</Arguments></Exec></Actions></Task>')
     path = os.path.join(p["dir"], "nord-resume-task.xml")
     try:
         with open(path, "w", encoding="utf-16") as f:
@@ -2963,85 +3269,125 @@ def nord_backstop_off() -> None:
         _run([_sys32("schtasks.exe"), "/Delete", "/TN", NORD_TASK, "/F"], timeout=60)
 
 
-def nord_user(p: dict, st: dict, action: str, minutes: int = 0) -> str:
-    """The USER part: NordVPN's app (it runs as you). Pause = close it and remember to open it again at the end."""
+def _admin_said(n: object, word: str) -> bool:
+    """The admin copy's outbox names this word for action n (the user part reads it; untrusted, only a hint)."""
+    box = admin_box(OUTBOX)
+    if not box or not _int(n, 2 ** 53):
+        return False
+    d = _load_json(os.path.join(box, "results.json"), {})
+    res = d.get("results") if isinstance(d.get("results"), list) else []
+    return any(isinstance(r, dict) and r.get("n") == n and r.get("word") == word for r in res[-ACTION_MAX_RESULTS:])
+
+
+def nord_user(p: dict, st: dict, action: str, minutes: int = 0, n: int = 0) -> str:
+    """The USER part: NordVPN's app (it runs as you). Pause = close it and remember to open it again at the end.
+    Resume (T-040) = open it only once the services run (nord_tick): '' = its word comes later."""
     if not nord_app() and not nord_app_running():
         return "not-here"
     if action == "nord-pause":
+        if nord_busy():
+            return "nord-updating"
         was = nord_app_running()
         if was:
             nord_kill_app()
-        st["nord"] = {"until": int(time.time()) + minutes * 60, "gui": bool(was or (st.get("nord") or {}).get("gui"))}
-        _log(p, f"NordVPN app paused for {minutes} min (signed action)")
+        st["nord"] = {"until": int(time.time()) + minutes * 60, "gui": bool(was or (st.get("nord") or {}).get("gui")),
+                      "n": n}
+        _log(p, f"NordVPN app paused for {minutes} min")
         return "paused"
-    st["nord"] = {}
-    if not nord_app_running():
-        nord_start_app()
-    _log(p, "NordVPN app back on (signed action)")
-    return "resumed"
+    st["nord"] = {"until": int(time.time()), "gui": True, "n": n}
+    if nord_tick(p, st, admin=False):   # services already up: opened now
+        _log(p, "NordVPN app back on (signed action)")
+    return ""
 
 
 def nord_resume_admin(p: dict, st: dict) -> bool:
     """End a pause (admin): the start types put back (Automatic only where it was Automatic before the pause), the
-    services started; the pause record is kept until they report running (the next round tries again)."""
+    services started and VERIFIED running (nord_start_verified); the pause record is kept until they are (the next
+    round tries again, NORD_RETRY apart); the one-shot task goes only then."""
     nd = st.get("nord") or {}
     types = nd.get("types") if isinstance(nd.get("types"), dict) else {}
-    now = nord_start_types()
+    svcs = nord_order(nd.get("svcs")) if isinstance(nd.get("svcs"), list) else None
+    now = nord_start_types(list(types))
     for svc, was in types.items():
-        if svc in NORD_SERVICES and was == "auto" and now.get(svc) not in (None, "auto"):
+        if _NORD_NAME.fullmatch(str(svc)) and was == "auto" and now.get(svc) not in (None, "auto"):
             _run([_sys32("sc.exe"), "config", svc, "start=", "auto"], timeout=30)
-    good = nord_set_services(True)
+    good = nord_start_verified(svcs)
     if good:
         st["nord"] = {}
         nord_backstop_off()
     else:
-        st["nord"] = {**nd, "until": int(nd.get("until") or time.time()), "tries": int(nd.get("tries", 0) or 0) + 1}
+        st["nord"] = {**nd, "until": min(int(nd.get("until") or time.time()), int(time.time())),
+                      "tries": int(nd.get("tries", 0) or 0) + 1, "next": int(time.time()) + NORD_RETRY}
     return good
 
 
 def nord_admin(p: dict, st: dict, action: str, minutes: int = 0, n: int = 0) -> str:
     """The ADMIN part: the NordVPN services (they filter inbound traffic, Tailscale's too). Pause = stop them (and
     the app, in every session); they come back at the end from this copy's own timer AND a one-shot SYSTEM task
-    (nord_backstop), hub or no hub."""
+    (nord_backstop), hub or no hub. "resumed" only when both verified RUNNING, else "failed" (kept, retried)."""
     if not nord_services():
         return "not-here"
     if action == "nord-pause":
+        if nord_busy():   # T-040: never stop Nord's services in the middle of its own update
+            _log(p, "NordVPN is updating: pause refused")
+            return "nord-updating"
         until = int(time.time()) + minutes * 60
         old = st.get("nord") or {}
-        st["nord"] = {"until": until, "types": old.get("types") or nord_start_types(), "n": n}
+        if old.get("svcs"):   # a pause inside a pause: what ran BEFORE the first one is what comes back
+            svcs, types = old["svcs"], old.get("types") or {}
+        else:   # T-040: exactly the Nord services running now (DNS, updater, ... too), their start types
+            svcs = nord_order([k for k, v in nord_services(nord_all()).items() if v]) or list(NORD_SERVICES)
+            types = nord_start_types(svcs)
+        st["nord"] = {"until": until, "types": types, "svcs": svcs, "n": n}
         save_acts(p, st)   # the timer is on disk BEFORE anything stops: a crash still resumes
-        nord_backstop(p, until)
+        nord_backstop(p, until, svcs)
         nord_kill_app()
         good = nord_set_services(False)
-        _log(p, f"NordVPN services paused for {minutes} min (signed action)")
+        _log(p, f"NordVPN services paused for {minutes} min")
         return "paused" if good else "failed"
+    st["nord"] = {**(st.get("nord") or {}), "n": n}
     good = nord_resume_admin(p, st)
-    _log(p, "NordVPN services back on (signed action)" if good else "NordVPN services did NOT start (trying again)")
+    save_acts(p, st)   # T-040: the ended pause is on disk at once (else the next round stopped them again)
+    _log(p, "NordVPN services back on (verified)" if good else "NordVPN services did NOT start (trying again)")
     return "resumed" if good else "failed"
 
 
 def nord_tick(p: dict, st: dict, admin: bool, out: list | None = None) -> bool:
     """The local timer (every loop round, and at start: also after a restart or a reboot): a pause whose minutes are
     up is ended HERE, whether or not the hub can be reached. While it runs, services that came back are stopped
-    again (admin). Admin: the record stays until the services report running (retried every round; "failed" goes
-    to the outbox once, through out). True when st changed."""
+    again (admin). Admin: the record stays until the services are verified running (retried NORD_RETRY apart);
+    "failed" goes to the outbox once, "resumed" when verified (through out). User (T-040): the app opens only once
+    both services run (or the admin copy said "resumed"; after NORD_GUI_WAIT anyway), its word then. True when st
+    changed."""
     nd = st.get("nord") or {}
     if not nd:
         return False
-    if time.time() >= nd.get("until", 0):
+    now = time.time()
+    if now >= nd.get("until", 0):
         if admin:
+            if now < int(nd.get("next", 0) or 0):
+                return False
             tries = int(nd.get("tries", 0) or 0)
+            n = nd.get("n")
             if nord_resume_admin(p, st):
-                _log(p, "NordVPN services back on (the pause ended)")
-            elif tries == 0 and out is not None and _int(nd.get("n"), 2 ** 53):
-                out.append((nd["n"], "failed"))   # told once; it keeps trying every round
+                _log(p, "NordVPN services back on (the pause ended; verified)")
+                if out is not None and _int(n, 2 ** 53):
+                    out.append((n, "resumed"))
+            elif tries == 0 and out is not None and _int(n, 2 ** 53):
+                out.append((n, "failed"))   # told once; it keeps trying
             return True
+        svc = nord_services()
+        up = not svc or all(svc.values()) or _admin_said(nd.get("n"), "resumed")
+        if not up and now - nd.get("until", 0) < NORD_GUI_WAIT:
+            return False   # the services aren't back yet: the app would only say "Background processes aren't running"
         st["nord"] = {}
         if nd.get("gui") and not nord_app_running():
             nord_start_app()
-            _log(p, "NordVPN app back on (the pause ended)")
+            _log(p, "NordVPN app back on" + ("" if up else " (its services still don't run)"))
+        if _int(nd.get("n"), 2 ** 53):
+            _result(st, nd["n"], "user", "resumed" if up else "failed")
         return True
-    if admin and any(nord_services().values()):
+    if admin and any(nord_services(nord_all()).values()):
         nord_set_services(False)   # e.g. after a reboot inside the pause (services on Automatic)
     return False
 
@@ -3055,24 +3401,71 @@ def spool_admin(p: dict, act: dict) -> str:
     """The admin part goes to the admin copy's inbox (you may only add a file there), with what it may need: the
     signed list authorizations (platform.json) and the signed helper update this helper last got. All of it untrusted
     there. -> '' (handed on) or no-admin."""
+    plat = _load_json(p["platform"], {})
+    return spool_carry(int(act["n"]), {"act": act, "auths": plat.get("auths") if isinstance(plat.get("auths"), list)
+                                       else [], "update": _load_json(p["offer_upd"], None)})
+
+
+def spool_carry(n: int, carry: dict) -> str:
+    """One file into the admin copy's inbox (a-<n>-<8 hex>.json; n = 0: signed revokes only). -> '' or no-admin."""
     box = admin_box(INBOX)
     if not box:   # review of 4eb47f1: no isdir() here - he may not read the inbox's attributes; the open says it
         return "no-admin"
-    plat = _load_json(p["platform"], {})
-    carry = {"act": act, "auths": plat.get("auths") if isinstance(plat.get("auths"), list) else [],
-             "update": _load_json(p["offer_upd"], None)}
     data = json.dumps(carry, separators=(",", ":")).encode()
-    if len(data) > MAX_SPOOL:
+    if len(data) > MAX_SPOOL and "auths" in carry:
         carry["auths"] = carry["auths"][-5:]
         data = json.dumps(carry, separators=(",", ":")).encode()
     try:
-        fd = os.open(os.path.join(box, f"a-{int(act['n'])}-{secrets.token_hex(4)}.json"),
+        fd = os.open(os.path.join(box, f"a-{int(n)}-{secrets.token_hex(4)}.json"),
                      os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(data)
     except OSError:
         return "no-admin"
     return ""
+
+
+def run_grants(conf: dict, p: dict, entries: object, revokes: object) -> bool:
+    """T-040: the pauses the hub queued under a standing permission + the signed revokes it relays. Each checked here
+    (grant_pause_ok: the pinned keys, the caps on THIS copy's own count); the user part runs, the admin part goes to
+    the admin copy (which checks it all again with ITS keys and ITS count). A refused one is told, never run. True
+    when one ran."""
+    trust, hold = _user_trust(p)
+    st = load_acts(p)
+    fresh = [r for r in (revokes if isinstance(revokes, list) else [])[:50]
+             if isinstance(r, dict) and r.get("grant") not in st["grev"]]
+    if fresh and take_revokes(st, trust, conf["machine"], fresh):
+        spool_carry(0, {"gp": None, "revokes": st["grevraw"]})
+        _log(p, "a standing permission was revoked (signed)")
+        save_acts(p, st)
+    ran = False
+    for e in sorted((x for x in (entries if isinstance(entries, list) else [])[:MAX_LIST]
+                     if isinstance(x, dict) and _int(x.get("id"), 2 ** 53)), key=lambda x: x["id"]):
+        i = e["id"]
+        if any(i in v for v in st["gids"].values()) or i in st["seen"]:
+            continue
+        try:
+            gid, minutes = grant_pause_ok(st, e, trust, conf["machine"], hold, gh=gh_revoked(p))
+        except Refused as x:
+            st["seen"] = (st["seen"] + [i])[-50:]
+            _result(st, i, "user", x.why if x.why in ACTION_WORDS else "shape")
+            _log(p, f"pause {i} under a standing permission REFUSED ({x.why})")
+            save_acts(p, st)
+            continue
+        save_acts(p, st)   # used up (number + count) BEFORE it runs
+        _log(p, f"pause {gid} for {minutes} min under standing permission {e['grant']['n']}")
+        w = nord_user(p, st, "nord-pause", minutes, gid)
+        _result(st, gid, "user", w)
+        if w == "nord-updating":   # nothing ran: the pause doesn't count; the AI asks again later
+            st["guse"] = st["guse"][:-1]
+            save_acts(p, st)
+            continue
+        w = spool_carry(gid, {"gp": e, "revokes": st["grevraw"]})
+        if w:
+            _result(st, gid, "admin", w)
+        save_acts(p, st)
+        ran = True
+    return ran
 
 
 def forward_admin(p: dict, st: dict) -> bool:
@@ -3111,7 +3504,7 @@ def user_action(conf: dict, p: dict, st: dict, ent: dict) -> tuple:
     """The USER part of a verified action. -> (word, restart?)."""
     a = ent["action"]
     if a in ("nord-pause", "nord-resume"):
-        return nord_user(p, st, a, ent["args"].get("minutes", 0)), False
+        return nord_user(p, st, a, ent["args"].get("minutes", 0), ent["n"]), False
     if a == "helper-restart":
         return "restarting", True
     if a == "helper-update":
@@ -3158,9 +3551,10 @@ def run_actions(conf: dict, p: dict, acts: object) -> bool:
         parts = ACTION_PARTS[ent["action"]]
         if "user" in parts:
             w, r = user_action(conf, p, st, ent)
-            _result(st, n, "user", w)
+            if w:   # '' = the word comes later (a resume: once the services run, nord_tick)
+                _result(st, n, "user", w)
             restart = restart or r
-        if "admin" in parts:
+        if "admin" in parts and not ("user" in parts and w == "nord-updating"):   # T-040: nothing stopped mid-update
             w = spool_admin(p, act)
             if w:
                 _result(st, n, "admin", w)
@@ -3209,9 +3603,13 @@ def wait_actions(conf: dict, p: dict, seconds: float, sha: str) -> bool:
             continue
         _ACT["back"] = 0
         acts = ans.get("actions") if isinstance(ans.get("actions"), list) else []
+        gps = ans.get("gp") if isinstance(ans.get("gp"), list) else []   # T-040: pauses under a standing permission
         st = load_acts(p)
-        new = [x for x in acts if isinstance(x, dict) and _int(x.get("n"), 2 ** 53) and x["n"] > st["last"]
-               and x["n"] not in st["seen"]]
+        new = [x for x in acts + gps if isinstance(x, dict) and (_int(x.get("n"), 2 ** 53) and x["n"] > st["last"]
+               or _int(x.get("id"), 2 ** 53) and not any(x["id"] in v for v in st["gids"].values()))
+               and x.get("n", x.get("id")) not in st["seen"]]
+        if gps or ans.get("grevokes"):
+            run_grants(conf, p, gps, ans.get("grevokes"))
         if run_actions(conf, p, acts):
             try:
                 _tell(conf, p, load_acts(p), 0, sha)   # the result goes before the restart
@@ -3279,6 +3677,8 @@ def admin_action(p: dict, st: dict, trust: dict | None, hold: bool, carry: objec
     """One carried action in the admin copy -> (n or 0, word, restart?). Everything is checked again here with this
     copy's own pinned keys and counter; the carried list authorizations and helper update too (by admin_install /
     admin_take_update)."""
+    if isinstance(carry, dict) and "gp" in carry:
+        return admin_grant(p, st, trust, hold, carry)
     if not isinstance(carry, dict) or not isinstance(carry.get("act"), dict) or not _int(carry["act"].get("n"), 2 ** 53):
         return 0, "shape", False
     act, n = carry["act"], carry["act"]["n"]
@@ -3311,6 +3711,31 @@ def admin_action(p: dict, st: dict, trust: dict | None, hold: bool, carry: objec
         return n, ("installed" if w == "installed" else "nothing" if w == "old" else w if w in ACTION_WORDS
                    else "failed"), w == "installed"
     return n, "action", False
+
+
+def admin_grant(p: dict, st: dict, trust: dict | None, hold: bool, carry: dict) -> tuple:
+    """T-040, the admin copy: a pause under a standing permission (or signed revokes only), checked again with ITS
+    keys, ITS machine id, ITS revokes and ITS own count. -> (id or 0, word, False)."""
+    take_revokes(st, trust, st["machine"], carry.get("revokes"))
+    e = carry.get("gp")
+    if e is None:
+        return 0, "", False
+    i = e.get("id") if isinstance(e, dict) and _int(e.get("id"), 2 ** 53) else 0
+    if not i:
+        return 0, "shape", False
+    try:
+        if not st["machine"]:
+            raise Refused("machine")
+        gid, minutes = grant_pause_ok(st, e, trust, st["machine"], hold, gh=gh_revoked(p))
+    except Refused as x:
+        _log(p, f"pause {i} under a standing permission REFUSED by the admin copy ({x.why})")
+        return i, x.why if x.why in ACTION_WORDS else "shape", False
+    save_acts(p, st)
+    _log(p, f"pause {gid} for {minutes} min under standing permission {e['grant']['n']} (admin copy)")
+    w = nord_admin(p, st, "nord-pause", minutes, gid)
+    if w == "nord-updating":   # nothing ran: not counted
+        st["guse"] = st["guse"][:-1]
+    return gid, w, False
 
 
 def _admin_results(p: dict, done: list) -> None:
@@ -3378,7 +3803,8 @@ def admin_loop(a) -> int:
             carry = _take_spool(os.path.join(inbox, name))
             st = load_acts(p)
             n, w, r = admin_action(p, st, trust, hold, carry)
-            if n:
+            save_acts(p, st)   # T-040: what the action changed (an ended pause) is kept - else the timer undid it
+            if n and w:
                 done.append((n, w))
             restart = restart or r
         _admin_results(p, done)
