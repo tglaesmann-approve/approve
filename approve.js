@@ -18,6 +18,8 @@
 //     version}) for the helper in this repo (sha computed here, and checked against the reviewed commit's file); the
 //     hub relays it; each machine checks it and the file itself.
 //  5. Review a change (review.js, T-032): #review=1&k=..&r=..&b=..&h=.. - files, packages, diffs, then authorize.
+//  6. "Update this computer" (T-050): #upd=1&m=..&mn=..&v=..[&av=..] from the hub's computer row = the helper review
+//     of 4 on one short screen (Approve on top, the review folded); m / mn / v / av are only shown, never signed.
 // The machine's helper checks everything itself with the keys it pinned at first set-up.
 (function () {
   "use strict";
@@ -534,10 +536,14 @@
   // ---------------------------------------------------------------- 4. a signed helper update (review first, T-032)
   // which commit of THIS repository the helper file came from + its message; the owner REVIEWS the change from the
   // previous helper commit (review.js: files, diffs, jumps) and authorizes there (GitHub's public API, no token)
-  function helperCommits(helper) {
+  // the newest two commits of the helper in THIS repository (GitHub's public API, no token)
+  function newestHelper() {
     var api = "https://api.github.com/repos/" + SRC + "/commits?path=" + HELPER + "&per_page=2";
-    fetch(api, { cache: "no-store", credentials: "omit", headers: { Accept: "application/vnd.github+json" } })
-      .then(function (r) { return r.ok ? r.json() : null; }).then(function (rows) {
+    return fetch(api, { cache: "no-store", credentials: "omit", headers: { Accept: "application/vnd.github+json" } })
+      .then(function (r) { return r.ok ? r.json() : null; });
+  }
+  function helperCommits(helper) {
+    newestHelper().then(function (rows) {
         rows = Array.isArray(rows) ? rows : [];
         var hexs = rows.map(function (x) { return x && x.sha; })
           .filter(function (x) { return typeof x === "string" && /^[0-9a-f]{40}$/.test(x); });
@@ -563,6 +569,35 @@
     $("u-sha").textContent = helper.sha;
     helperCommits(helper);
     if (!keys) { say(bad, "approver-key.json isn't in this repository yet: make the approval passkeys first."); }
+  }
+
+  // ---------------------------------------------------------------- 4b. "Update this computer" (T-050)
+  // #upd=1&m=<id>&mn=<name>&v=<its version>[&av=<its admin part's version>] from a computer's row on the hub. Every
+  // value is UNTRUSTED: shapes checked, shown only (the name, the versions); nothing from it is signed. The page asks
+  // GitHub ITSELF for the newest helper commit and runs the SAME helper review (review.js: every check, the same
+  // T-028 signature) on one short screen.
+  function askedUpdate() {
+    var q = new URLSearchParams(String(location.hash || "").replace(/^#/, ""));
+    if (q.get("upd") !== "1") { return null; }
+    var m = q.get("m");
+    if (m === null || q.getAll("m").length !== 1 || !SHAPES.m.test(m)) { return false; }
+    var ver = function (k) { var x = q.get(k); return x !== null && /^[0-9]{1,6}$/.test(x) ? Number(x) : null; };
+    var mn = String(q.get("mn") || "").replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "").slice(0, 60);
+    return { m: m, mn: mn, v: ver("v"), av: ver("av") };
+  }
+
+  function showUpdate(u, cx) {
+    var fail = function (m) { window.HHReview.start(cx, { o: null, upd: u, fail: m }); };
+    if (!cx.helper) { fail(HELPER + " isn't in this repository (or names no version): nothing to update to yet."); return; }
+    newestHelper().then(function (rows) {
+        rows = Array.isArray(rows) ? rows : [];
+        var hexs = rows.map(function (x) { return x && x.sha; })
+          .filter(function (x) { return typeof x === "string" && /^[0-9a-f]{40}$/.test(x); });
+        var par = rows[0] && Array.isArray(rows[0].parents) && rows[0].parents[0] ? rows[0].parents[0].sha : "";
+        var base = hexs[1] || (typeof par === "string" && /^[0-9a-f]{40}$/.test(par) ? par : "");
+        if (!hexs.length || !base || base === hexs[0]) { fail("GitHub didn't name the newest version. Try again later."); return; }
+        window.HHReview.start(cx, { o: { repo: SRC, base: base, head: hexs[0], kind: "helper" }, upd: u });
+      }).catch(function () { fail("GitHub couldn't be reached. Try again later."); });
   }
 
   // the T-028 helper update signature, unchanged (machines with helper 3 check exactly this): one tap signs
@@ -602,17 +637,23 @@
     window.addEventListener("hashchange", function () { location.reload(); });
     Promise.all([loadKeys(), loadHelper(), loadOnboard()]).then(function (got) {
       var keys = got[0], helper = got[1], ob = got[2];
-      var o = asked(), x = askedAction(), g = askedGrant();
-      if (g) {   // T-040: a standing permission (or its revoke)
+      var o = asked(), x = askedAction(), g = askedGrant(), u = askedUpdate();
+      var cx = { keys: keys, helper: helper, SRC: SRC, HELPER: HELPER, canonical: canonical,
+          sha256: sha256, hex: hex, enc: enc, b64u: b64u, assertWith: assertWith,
+          back: function (f) { backTo(keys, f); }, signUpdate: function (h) { return signUpdate(keys, h); } };
+      if (u === false) {
+        $("broken").hidden = false;   // an update link that isn't whole: never silent
+      } else if (u && window.HHReview) {   // T-050: "Update this computer" from the hub - one short screen
+        showUpdate(u, cx);
+        if (!window.PublicKeyCredential) { $("rv-go").disabled = true; }
+      } else if (g) {   // T-040: a standing permission (or its revoke)
         showGrant(g, keys);
         if (!window.PublicKeyCredential) { $(g.revoke !== undefined ? "v-go" : "g-go").disabled = true; }
       } else if (x) {   // T-037: a signed action from the fixed menu
         showAction(x, keys);
         if (!window.PublicKeyCredential) { $("x-go").disabled = true; }
       } else if (window.HHReview && window.HHReview.isReview(frag)) {   // T-032: review a change, then authorize it
-        window.HHReview.start({ keys: keys, helper: helper, SRC: SRC, HELPER: HELPER, canonical: canonical,
-          sha256: sha256, hex: hex, enc: enc, b64u: b64u, assertWith: assertWith,
-          back: function (f) { backTo(keys, f); }, signUpdate: function (h) { return signUpdate(keys, h); } });
+        window.HHReview.start(cx);
         if (!window.PublicKeyCredential) { $("rv-go").disabled = true; }
       } else if (o) {
         showAsk(o, keys);

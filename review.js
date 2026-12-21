@@ -17,7 +17,7 @@
                 packages: 500, commits: 50, files: 300 };
   var SHAPE = { r: /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/, b: /^[0-9a-f]{40}$/,
                 h: /^[0-9a-f]{40}$/, k: /^(?:helper|list)$/ };
-  var KINDS = { helper: "Helper update (the program on your machines)", list: "Install list (what a computer installs)" };
+  var KINDS = { helper: "Update of the HomeHub program on your computers", list: "Install list (what a computer installs)" };
   var SOURCES = ["winget", "pip", "pipx", "npm", "apt", "brew", "scoop", "choco", "other"];
   var LISTNAME = "install-list.json";
   var CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g;
@@ -203,11 +203,49 @@
 
   var st = null;   // {o, cx, files, view}
 
-  function start(cx) {
-    var o = parseLink(location.hash);
+  // T-050 (owner 2026-12-20: the update path was a jumble): a helper update is ONE short screen - what changes in one
+  // sentence, ONE Approve, and the whole review (facts, compare link, commits, files, diffs) folded under "Review the
+  // code". Only the layout and words move: every check below and the signature stay exactly as they were.
+  function helperLayout(cx, upd) {
+    var h = cx.helper, v = h ? Number(h.version) : 0;
+    var who = upd ? (upd.mn || upd.m) : "";
+    $("rv-h2").textContent = (upd ? "Update this computer" : "Update your computers") + (v ? " to version " + v : "");
+    var now = upd && upd.v !== null ? " " + who + " runs version " + upd.v +
+      (upd.av !== null ? " (its admin part: version " + upd.av + ")" : "") + " now." : "";
+    $("rv-upd-what").textContent = (v ? "Version " + v : "A new version") + " of the HomeHub program on your computers " +
+      "is ready." + now + " One Approve sends it to all of them - each one (and its admin part) checks it again, " +
+      "installs it by itself and keeps the old version to fall back to.";
+    $("rv-upd").hidden = false;
+    if (upd && v && upd.v !== null && upd.v >= v && (upd.av === null || upd.av >= v)) {
+      say($("rv-upd-same"), who + " already runs version " + v + ". Nothing to update.");
+      $("rv-auth").hidden = true;
+    }
+    var more = el("details");
+    more.id = "rv-more";
+    more.appendChild(el("summary", "", "Review the code"));
+    var body = $("rv-body");
+    body.parentNode.insertBefore(more, body);
+    more.appendChild(body);
+    more.parentNode.insertBefore($("rv-auth"), more);
+    $("rv-auth-h").hidden = true;
+    $("rv-auth-note").textContent = "Your approval passkey signs exactly this version (its SHA-256, under Review the " +
+      "code). Each computer checks the signature and the file again before it installs it.";
+    $("rv-go").textContent = "Approve";
+    $("rv-done").firstChild.textContent = "Approved. Taking you back to your hub... ";
+    if (h) {
+      $("rv-hv").textContent = String(h.version) + " (" + h.date + ")";
+      $("rv-hsha").textContent = h.sha;
+      $("rv-hfacts").hidden = false;
+    }
+  }
+
+  function start(cx, opt) {
+    opt = opt || {};
+    var o = opt.o !== undefined ? opt.o : parseLink(location.hash);
     $("review").hidden = false;
+    if ((o && o.kind === "helper") || opt.upd) { helperLayout(cx, opt.upd || null); }
     if (!o) {
-      say($("rv-bad"), "This review link is incomplete or damaged. Start again from where you got it.");
+      say($("rv-bad"), opt.fail || "This review link is incomplete or damaged. Start again from where you got it.");
       $("rv-go").disabled = true;
       return;
     }
@@ -295,9 +333,11 @@
     return gh(path, 1024 * 1024).then(function (r) {
       var rows = r.bytes ? readJson(r) : null;
       rows = Array.isArray(rows) ? rows.filter(function (x) { return x && typeof x.sha === "string" && SHAPE.h.test(x.sha); }) : [];
+      var msg = rows.length && rows[0].commit && typeof rows[0].commit.message === "string" ? rows[0].commit.message : "";
+      $("rv-hmsg").textContent = clean(msg.split("\n")[0], 200) || "(no message)";
       if (!rows.length || rows[0].sha !== o.head) {
         st.notNewest = true;
-        say($("rv-main"), "That isn't the newest helper in this repository. Start again from \"Update the helper\".");
+        say($("rv-main"), "That isn't the newest version in this repository. Start again from \"Update this computer\" on your hub.");
       }
       return ver(o.head).then(function (top) {
         var i = 1;
@@ -618,7 +658,7 @@
       var rows = null;
       try { rows = r.bytes ? JSON.parse(text(r.bytes)) : null; } catch (e) { rows = null; }
       if (!Array.isArray(rows) || !rows.length || !rows[0] || rows[0].sha !== o.head) {
-        throw new Error("That isn't the newest helper in this repository (GitHub didn't confirm it). Start again from \"Update the helper\".");
+        throw new Error("That isn't the newest version in this repository (GitHub didn't confirm it). Start again from \"Update this computer\" on your hub.");
       }
       return raw(cx.SRC, cx.HELPER, o.head, 2 * 1024 * 1024);
     }).then(function (r) {

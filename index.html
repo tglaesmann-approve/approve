@@ -47,8 +47,18 @@ the hub</a></p>
 </section>
 
 <section id="review" hidden>
-<h2>Review a change, then authorize it</h2>
-<p class="muted small">Everything below comes from GitHub (this page asks api.github.com itself, without a sign-in),
+<h2 id="rv-h2">Review a change, then authorize it</h2>
+<div id="rv-upd" hidden>
+<p id="rv-upd-what"></p>
+<p id="rv-upd-same" class="warn" hidden></p>
+</div>
+<p id="rv-wait" class="muted" hidden></p>
+<p id="rv-private" class="err" hidden>This list's repository isn't public, so this page can't show it to you.
+Nothing can be authorized here: an install list must live where this page can read it (ask the PM).</p>
+<p id="rv-main" class="err" role="alert" hidden></p>
+<p id="rv-big" class="warn" hidden></p>
+<div id="rv-body">
+<p id="rv-intro" class="muted small">Everything below comes from GitHub (this page asks api.github.com itself, without a sign-in),
 never from your hub. The link only names the repository and the two versions; look at what changed, then authorize
 exactly the new version.</p>
 <dl class="facts">
@@ -58,13 +68,13 @@ exactly the new version.</p>
 <dt>New version (commit) - the one you authorize</dt><dd><code id="rv-head"></code></dd>
 <dt>Must be on the main branch</dt><dd><code id="rv-branch"></code></dd>
 </dl>
+<dl class="facts" id="rv-hfacts" hidden>
+<dt>Version in this repository</dt><dd id="rv-hv"></dd>
+<dt>Its SHA-256 (computed by this page; the one you sign)</dt><dd><code id="rv-hsha"></code></dd>
+<dt>Its message (the source: "helper from HomeHub &lt;commit&gt;")</dt><dd id="rv-hmsg"></dd>
+</dl>
 <p id="rv-gh"></p>
-<p id="rv-wait" class="muted" hidden></p>
-<p id="rv-private" class="err" hidden>This list's repository isn't public, so this page can't show it to you.
-Nothing can be authorized here: an install list must live where this page can read it (ask the PM).</p>
 <p id="rv-sum"></p>
-<p id="rv-main" class="err" role="alert" hidden></p>
-<p id="rv-big" class="warn" hidden></p>
 <details id="rv-commits-box"><summary>Commits (<span id="rv-commits-n">0</span>)</summary><ul id="rv-commits" class="rvcommits"></ul></details>
 <div id="rv-pk" hidden>
 <h3>Packages</h3>
@@ -91,8 +101,10 @@ address the list gives as the package's official page.</p>
 <p id="rv-v-gh" class="small"></p>
 <div id="rv-code" class="code"></div>
 </div>
-<h3>Authorize</h3>
-<p class="muted small">Your approval passkey signs the repository, the two versions above, what it is and the time. A
+</div>
+<div id="rv-auth">
+<h3 id="rv-auth-h">Authorize</h3>
+<p id="rv-auth-note" class="muted small">Your approval passkey signs the repository, the two versions above, what it is and the time. A
 computer takes exactly the new version and checks the signature itself with the passkeys it pinned.</p>
 <p id="rv-nolist" class="err" role="alert" hidden></p>
 <div id="rv-unseen" class="warn" hidden><p id="rv-unseen-t"></p>
@@ -101,6 +113,7 @@ computer takes exactly the new version and checks the signature itself with the 
 <p><button id="rv-go" type="button" disabled>Authorize this exact version</button></p>
 <p id="rv-done" hidden>Authorized. Taking you back to your hub... <a id="rv-hub" href="#" rel="noopener noreferrer">Go back to
 the hub</a></p>
+</div>
 </section>
 
 <section id="act" hidden>
@@ -117,11 +130,11 @@ built-in code for it; the hub only passes it on (it can hold it back, never chan
 <option value="nord-pause">Pause NordVPN</option>
 <option value="nord-resume">Turn NordVPN back on</option>
 <option value="install-list">Run admin items</option>
-<option value="helper-update">Take the helper update</option>
-<option value="helper-restart">Restart the helper</option>
+<option value="helper-update">Take the update you approved</option>
+<option value="helper-restart">Restart the HomeHub program</option>
 </select></p>
 <p id="x-note" class="muted small">A paused NordVPN turns itself back on when the minutes are up. "Run admin items" =
-the admin items of your install list; "Take the helper update" = the one you already approved.</p>
+the admin items of your install list; "Take the update you approved" = the newest one you approved.</p>
 <p id="x-min-box"><label for="x-min">Minutes (5 to 240)</label><br>
 <input id="x-min" type="number" min="5" max="240" step="1" value="30" inputmode="numeric"></p>
 <p><label for="x-valid">If a computer is off, it may still start this within</label><br>
@@ -273,20 +286,20 @@ yourself, here.</p>
 </details>
 
 <details id="update">
-<summary><h2>Update the helper on your machines</h2> <span class="muted small">(tap to open)</span></summary>
-<p>The hub never hands out the helper. Put the new <code>homehub_helper.py</code> in this repository first, taken from
-HomeHub's own repository on GitHub (you or the PM publish it - never from the hub), and look at what changed (the link
-below: every file, line by line). Then authorize it there with one passkey tap: your hub passes it on, and each
-machine installs it only if the file's SHA-256 is this one and its version is higher than the one it runs (it tests the
-new helper first and keeps the previous one to fall back to).</p>
+<summary><h2>Update your computers</h2> <span class="muted small">(tap to open)</span></summary>
+<p>The usual way: "Update this computer" on a computer's row on your hub. From here: the newest version of the
+HomeHub program in this repository (<code>homehub_helper.py</code>, published here from HomeHub's own repository - never
+from the hub). One passkey tap approves it; your hub passes it on, and each computer installs it only if the file's
+SHA-256 is this one and its version is higher than the one it runs (it tests the new version first and keeps the
+previous one to fall back to).</p>
 <dl class="facts">
-<dt>Helper in this repository</dt><dd id="u-ver"></dd>
+<dt>Version in this repository</dt><dd id="u-ver"></dd>
 <dt>Its SHA-256 (computed by this page)</dt><dd><code id="u-sha"></code></dd>
 <dt>From commit</dt><dd><code id="u-commit"></code></dd>
 <dt>Its message (the source: "helper from HomeHub &lt;commit&gt;")</dt><dd id="u-msg"></dd>
 </dl>
 <p id="u-bad" class="err" role="alert" hidden></p>
-<p><a id="u-review" class="btn" href="#" hidden>Review this update, then authorize it</a></p>
+<p><a id="u-review" class="btn" href="#" hidden>Update your computers to this version</a></p>
 </details>
 
 <section id="about">
@@ -310,8 +323,8 @@ account and can never be scoped to this organization.</li>
 Machines drop it the next time GitHub answers them. Deleting the file or the repository (or making it private) makes
 every machine hold: no new project, no helper update. If GitHub can't be reached, machines keep using the passkeys
 they pinned.</li>
-<li><b>Actions</b> (pause NordVPN, run admin items, update or restart the helper) come only from the fixed list above
-and only with your passkey; a new kind of action only ever arrives inside a helper update you approved. A paused
+<li><b>Actions</b> (pause NordVPN, run admin items, update or restart the HomeHub program) come only from the fixed list above
+and only with your passkey; a new kind of action only ever arrives inside an update you approved. A paused
 NordVPN turns itself back on when the minutes are up, even if the hub can't be reached.</li>
 <li><b>Only run a set-up line you made yourself</b> on this page. The machine helper never asks to be run again.</li>
 </ul>
