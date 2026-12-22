@@ -200,6 +200,8 @@
     return x;
   }
   function say(e, t) { e.textContent = t; e.hidden = !t; }
+  // T-052: a commit id shows 7 characters; the full id stays one tap away (the <details> around it)
+  function setId(id, v) { $(id).textContent = v; $(id + "-s").textContent = /^[0-9a-f]{40}$/.test(v) ? v.slice(0, 7) : v; }
 
   var st = null;   // {o, cx, files, view}
 
@@ -231,6 +233,7 @@
     $("rv-auth-note").textContent = "Your approval passkey signs exactly this version (its SHA-256, under Review the " +
       "code). Each computer checks the signature and the file again before it installs it.";
     $("rv-go").textContent = "Approve";
+    $("rv-what").textContent = "Sends this version to your computers. Each one checks it again.";
     $("rv-done").firstChild.textContent = "Approved. Taking you back to your hub... ";
     if (h) {
       $("rv-hv").textContent = String(h.version) + " (" + h.date + ")";
@@ -253,9 +256,12 @@
            noList: false, unseen: [] };
     $("rv-checked").addEventListener("change", ready);
     $("rv-kind").textContent = KINDS[o.kind];
+    if (o.kind !== "helper") {   // ONE plain sentence first (a helper update has its own, above)
+      say($("rv-lead"), "You're allowing your computers to use the new version of your install list. Look at what changed, then say yes.");
+    }
     $("rv-repo").textContent = o.repo;
-    $("rv-base").textContent = o.kind === "helper" ? "(the previous helper version: GitHub is asked)" : o.base;
-    $("rv-head").textContent = o.head;
+    setId("rv-base", o.kind === "helper" ? "(the previous helper version: GitHub is asked)" : o.base);
+    setId("rv-head", o.head);
     $("rv-go").disabled = true;
     $("rv-prev").addEventListener("click", function () { jump(-1); });
     $("rv-next").addEventListener("click", function () { jump(1); });
@@ -293,7 +299,7 @@
       // 3. a helper update: the page picks the old version itself (the commit of the previous HELPER_VERSION)
       return o.kind === "helper" ? helperBase() : null;
     }).then(function () {
-      $("rv-base").textContent = o.base;
+      setId("rv-base", o.base);
       $("rv-gh").appendChild(a("https://github.com/" + o.repo + "/compare/" + o.base + "..." + o.head, "Open this change on github.com"));
       return gh("/repos/" + o.repo + "/compare/" + o.base + "..." + o.head, 8 * 1024 * 1024);
     }).then(function (r) {

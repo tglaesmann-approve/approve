@@ -101,7 +101,11 @@ import urllib.parse
 import urllib.request
 
 VERSION = 1              # the signed message format (homehub/machines.py)
-HELPER_VERSION = 10      # this file's own version: a signed update must name a HIGHER one (no downgrade)
+HELPER_VERSION = 12      # this file's own version: a signed update must name a HIGHER one (no downgrade)
+# 11 (T-053, 2026-12-20): an approval may carry "lives at <path>" (a POINTER project): <projects>/<id>/ then holds
+# only POINTER_FILE, the pointed-to folder is never cloned into, moved, written or opened; <projects>/PROJECTS.md is a
+# view written here. Helpers before 11 refuse such an offer as "shape" (an unknown field) and the hub says "update
+# this computer first".
 HELPER_DATE = "2026-12-20"
 MAX_ANSWER = 256 * 1024   # the hub caps its answers below this (homehub/machines.py MAX_ANSWER)
 NAMESPACE = "homehub-machine"
@@ -634,7 +638,14 @@ OFFER_TTL = 24 * 3600   # an approval not picked up within a day is refused ("st
 MIN_FIRST_PINS = 2      # the first set-up pins TWO approval passkeys (phone + a backup); no remote key rotation
 MAX_PINS, MAX_OFFERS, MAX_LIST = 20, 50, 200
 WINDOWS_NAMES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
-REFUSE_WORDS = ("key", "binding", "origin", "uv", "signature", "old", "stale", "login", "repo", "folder", "shape")
+REFUSE_WORDS = ("key", "binding", "origin", "uv", "signature", "old", "stale", "login", "repo", "folder", "shape",
+                "path", "missing")   # T-053: path = a "lives at" folder that can't be used; missing = not there
+MAX_PLACES = 60   # T-053b: same cap as the hub (machines.MAX_PLACES)
+POINTER_FILE = ".homehub-pointer"   # T-053: the ONLY file in <projects>/<id>/ of a project that lives elsewhere
+VIEW_FILE = "PROJECTS.md"           # T-053: <projects>/PROJECTS.md, a VIEW rewritten here, never read back
+MAX_PATH = 240
+_PATH_POSIX = re.compile(r"/[\x20-\x7e]*")
+_PATH_WIN = re.compile(r"[A-Za-z]:\\[\x20-\x7e]*")
 # signed helper updates: the challenge's domain word (assets/approve-page/approve.js + homehub/machines.py: the same)
 UPDATE_CTX = "homehub-helper-v1"
 # why an update was not installed (told to the hub as this word only; "" = fine)
@@ -930,12 +941,15 @@ def _answer_ok(a: object, trust: dict, ch: bytes) -> None:
         raise Refused("signature")
 
 
-def approve_challenge(machine: str, key_fp: str, project: str, repo: str, n: int, t: int) -> bytes:
+def approve_challenge(machine: str, key_fp: str, project: str, repo: str, n: int, t: int, path: str = "") -> bytes:
     """The 32 bytes the approval passkey signs for one project on one machine (homehub/machines.py and
     assets/approve-page/approve.js: exactly the same). t = when the hub made the link (unix seconds): the helper
-    refuses one older than OFFER_TTL."""
-    body = json.dumps({"key": key_fp, "machine": machine, "n": n, "project": project, "repo": repo, "t": t},
-                      sort_keys=True, separators=(",", ":"))
+    refuses one older than OFFER_TTL. path (T-053) = "lives at": in the signed bytes only when given (an approval
+    without one signs exactly the bytes it always did)."""
+    d = {"key": key_fp, "machine": machine, "n": n, "project": project, "repo": repo, "t": t}
+    if path:
+        d["path"] = path
+    body = json.dumps(d, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256((APPROVE_CTX + "\n" + body).encode()).digest()
 
 
@@ -960,6 +974,146 @@ def project_folder(base: str, pid: str) -> str:
     return path
 
 
+def path_shape_ok(path: object) -> bool:
+    """T-053: a "lives at" path's SHAPE (the hub, the approval page and this helper: the same rule): printable ASCII
+    only (no control or bidi characters), <= MAX_PATH, absolute (/... or X:\\...), no empty, "." or ".." part, no
+    trailing separator; a POSIX path has no backslash, a Windows one none of : * ? " < > | / after the drive."""
+    if not isinstance(path, str) or not 2 <= len(path) <= MAX_PATH:
+        return False
+    if _PATH_POSIX.fullmatch(path):
+        if "\\" in path:
+            return False
+        parts = path[1:].split("/")
+    elif _PATH_WIN.fullmatch(path):
+        rest = path[3:]
+        if any(c in rest for c in ':*?"<>|/'):
+            return False
+        parts = rest.split("\\")
+    else:
+        return False
+    return all(x and x not in (".", "..") and x == x.rstrip(" .") for x in parts)
+
+
+def _inside(a: str, b: str) -> bool:
+    """a is b or inside it (both real, absolute; case-insensitive on Windows)."""
+    a, b = os.path.normcase(a), os.path.normcase(b)
+    return a == b or a.startswith(b.rstrip(os.sep) + os.sep)
+
+
+def pointer_path(path: object, base: str, conf: str) -> str:
+    """T-053: the "lives at" folder of a pointer project, checked HERE (the signed path, never taken from a folder):
+    the shape, absolute on THIS computer, normalised already, no link anywhere (realpath == the path), not the projects
+    folder or inside it, not the helper's own config folder, inside it or above it. Refused("path"); a folder that
+    isn't there (or isn't a folder) = Refused("missing"). Only stats it: never opens, lists or writes in it."""
+    if not path_shape_ok(path) or not os.path.isabs(path) or os.path.normpath(path) != path:
+        raise Refused("path")
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(path):
+        raise Refused("missing" if not os.path.lexists(path) else "path")
+    if not os.path.isdir(path):
+        raise Refused("missing")
+    rb, rc = os.path.realpath(base), os.path.realpath(conf)
+    if _inside(path, rb) or _inside(rb, path) or _inside(path, rc) or _inside(rc, path):
+        raise Refused("path")
+    return path
+
+
+def pointer_folder_ok(folder: str) -> None:
+    """<projects>/<id>/ may become a pointer only when it is new, empty or already just the pointer file (the helper
+    never moves or deletes what is there). Refused("folder")."""
+    if os.path.lexists(folder):
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            raise Refused("folder") from None
+        if any(x != POINTER_FILE for x in names):
+            raise Refused("folder")
+        pf = os.path.join(folder, POINTER_FILE)
+        if os.path.lexists(pf) and (os.path.islink(pf) or not os.path.isfile(pf)):
+            raise Refused("folder")
+
+
+def clone_target(base: str, pid: str, ent: dict) -> str | None:
+    """T-041 (clone-on-approve, later) MUST ask this first: where a project may be cloned, or None for a POINTER
+    project (it lives elsewhere: nothing is ever cloned for it, there or anywhere)."""
+    if not isinstance(ent, dict) or ent.get("path"):
+        return None
+    return project_folder(base, pid)
+
+
+def where(base: str, pid: str, ent: dict) -> str:
+    """here / elsewhere / missing: only tests that the folder exists (never opens it)."""
+    if ent.get("path"):
+        p = str(ent["path"])
+        return "elsewhere" if os.path.isdir(p) and not os.path.islink(p) else "missing"
+    f = os.path.join(base, pid)
+    return "here" if os.path.isdir(f) and not os.path.islink(f) else "missing"
+
+
+def write_pointer(folder: str, pid: str, ent: dict) -> None:
+    """<projects>/<id>/.homehub-pointer = {id, path, n} (written fresh; a view for people and AIs - the trusted copy
+    is the helper's own list). Never touches the pointed-to folder."""
+    if not os.path.lexists(folder):
+        os.mkdir(folder, 0o755)
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        raise Refused("folder")
+    pf = os.path.join(folder, POINTER_FILE)
+    tmp = pf + ".tmp"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"id": pid, "path": ent["path"], "n": ent["n"]}, f, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, pf)
+
+
+def drop_pointer(base: str, pid: str) -> None:
+    """A pointer project switched off: its pointer file goes, and its folder if that left it empty. Only those."""
+    try:
+        folder = project_folder(base, pid)
+        pf = os.path.join(folder, POINTER_FILE)
+        if os.path.isfile(pf) and not os.path.islink(pf):
+            os.unlink(pf)
+        if os.path.isdir(folder) and not os.listdir(folder):
+            os.rmdir(folder)
+    except (Refused, OSError):
+        pass
+
+
+def write_view(base: str, lst: dict) -> None:
+    """<projects>/PROJECTS.md: a VIEW of this computer's list (here / elsewhere + path / missing), rewritten after every
+    round. Never read back as input: a changed file is simply overwritten. Skipped when the folder can't be used."""
+    try:
+        base = os.path.abspath(base)
+        if not os.path.isdir(base) or os.path.islink(base):
+            return
+        lines = ["# Projects on this computer", "",
+                 "Written by the HomeHub helper after every check: a VIEW only. Edits here are overwritten and never "
+                 "read; the trusted list is the helper's own. A project that lives elsewhere has only a "
+                 f"`{POINTER_FILE}` file in its folder here.", "",
+                 "| Project | Repository | Where | Path |", "|---|---|---|---|"]
+        for pid, ent in sorted(lst["projects"].items()):
+            if not isinstance(ent, dict) or not _ID.fullmatch(pid):
+                continue
+            w = where(base, pid, ent)
+            path = str(ent.get("path") or os.path.join(base, pid))
+            word = {"here": "here", "elsewhere": "elsewhere", "missing": "missing"}[w]
+            lines.append(f"| {pid} | {_SAFE.sub('', str(ent.get('repo', '')))} | {word} | "
+                         f"{path.replace('|', '')} |")
+        if not lst["projects"]:
+            lines.append("| (none yet) | | | |")
+        vf = os.path.join(base, VIEW_FILE)
+        tmp = vf + ".tmp"
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp, vf)   # replaces a link itself, never writes through one
+    except OSError:
+        pass
+
+
 def _client(raw: bytes) -> dict:
     def no_dupes(pairs):
         d = {}
@@ -979,19 +1133,25 @@ def _int(v: object, top: int) -> bool:
 
 
 def verify_offer(offer: object, trust: dict, machine: str, key_fp: str, last: int, login: str, base: str,
-                 now: float | None = None, since: int = 0) -> dict:
+                 now: float | None = None, since: int = 0, conf: str | None = None) -> dict:
     """One offer the hub relays -> the local entry {repo, n, folder}, or Refused(why). Checked here, never trusted:
     a pinned approval passkey signed exactly this machine + its current key + project + repo + counter + issued-at,
     with user verification, on the approval page's website (<org>.github.io); the counter is newer than any this
-    machine took; the repo is on this computer's own GitHub login; the folder is derived here."""
-    if not isinstance(offer, dict) or set(offer) != {"project", "repo", "n", "t", "a"}:
+    machine took; the repo is on this computer's own GitHub login; the folder is derived here. T-053: an offer may
+    carry "path" (lives at): it is in the signed bytes, checked here (pointer_path) and <projects>/<id> must be new,
+    empty or just the pointer file."""
+    if not isinstance(offer, dict) or set(offer) not in ({"project", "repo", "n", "t", "a"},
+                                                         {"project", "repo", "n", "t", "a", "path"}):
         raise Refused("shape")
     pid, repo, n, t, a = offer["project"], offer["repo"], offer["n"], offer["t"], offer["a"]
+    path = offer.get("path", "")
+    if "path" in offer and not path_shape_ok(path):
+        raise Refused("path")
     if not isinstance(pid, str) or not _ID.fullmatch(pid):
         raise Refused("folder")
     if not _int(t, 2 ** 40) or not repo_ok(repo) or not _int(n, 2 ** 53):
         raise Refused("shape")
-    _answer_ok(a, trust, approve_challenge(machine, key_fp, pid, repo, n, t))
+    _answer_ok(a, trust, approve_challenge(machine, key_fp, pid, repo, n, t, path))
     if n <= last or t < since:   # since = when the counter was reset here: nothing approved before it counts again
         raise Refused("old")
     now = time.time() if now is None else now
@@ -1001,7 +1161,12 @@ def verify_offer(offer: object, trust: dict, machine: str, key_fp: str, last: in
         raise Refused("login")
     if _REPO.fullmatch(repo).group(1).lower() != login.lower():
         raise Refused("repo")
-    return {"repo": repo, "n": n, "folder": project_folder(base, pid)}
+    folder = project_folder(base, pid)
+    if not path:
+        return {"repo": repo, "n": n, "folder": folder}
+    pointer_path(path, base, conf or config_dir())
+    pointer_folder_ok(folder)
+    return {"repo": repo, "n": n, "folder": folder, "path": path}
 
 
 def verify_update(upd: object, trust: dict, have: int, last: int, now: float | None = None, since: int = 0) -> dict:
@@ -1323,7 +1488,10 @@ def selftest() -> int:
     try:
         good = ed25519_verify(pub, sig, b"") and not ed25519_verify(pub, sig, b"x") \
             and len(approve_challenge("m", "SHA256:x", "p", "o/r", 1, 1)) == 32 \
-            and len(update_challenge("0" * 64, 1, 1, 1)) == 32 and sys.version_info >= (3, 9) and _dry_round()
+            and len(update_challenge("0" * 64, 1, 1, 1)) == 32 and sys.version_info >= (3, 9) and _dry_round() \
+            and approve_challenge("m", "SHA256:x", "p", "o/r", 1, 1, "/a") != approve_challenge("m", "SHA256:x", "p",
+                                                                                               "o/r", 1, 1) \
+            and path_shape_ok("/a/b") and path_shape_ok("C:\\a") and not path_shape_ok("/a/../b")
     except (Exception, SystemExit):   # noqa: BLE001 - any crash in the dry round (argparse exits) = a broken helper
         good = False
     print("selftest ok" if good else "selftest FAILED")
@@ -1369,7 +1537,10 @@ def sync(conf: dict, p: dict, quiet: bool = False, hold: bool = False, take_offe
     offers, off, upd = _clean_answer(ans)
     out["lists"] = ans.get("lists") if isinstance(ans.get("lists"), list) else []   # T-033: checked in take_lists
     for pid in off:
-        if lst["projects"].pop(pid, None) is not None:
+        gone = lst["projects"].pop(pid, None)
+        if gone is not None:
+            if isinstance(gone, dict) and gone.get("path") and not ADMIN_MODE:
+                drop_pointer(conf["folder"], pid)   # only its own pointer file; the project's folder is never touched
             out["removed"].append(pid)
             _log(p, f"removed {pid} (switched off on the hub)")
         lst["refused"].pop(pid, None)
@@ -1383,21 +1554,34 @@ def sync(conf: dict, p: dict, quiet: bool = False, hold: bool = False, take_offe
         if login is None:
             login = github_owner()
         try:
-            ent = verify_offer(o, trust, mid, kfp, lst["last"], login, conf["folder"], since=lst["since"])
+            ent = verify_offer(o, trust, mid, kfp, lst["last"], login, conf["folder"], since=lst["since"], conf=p["dir"])
+            if ent.get("path"):
+                if ADMIN_MODE:
+                    raise Refused("folder")   # the admin copy never writes in the owner's projects folder
+                try:
+                    write_pointer(ent["folder"], pid, ent)
+                except OSError:
+                    raise Refused("folder") from None
         except Refused as e:
             if pid and _int(o.get("n"), 2 ** 53):
                 lst["refused"][pid] = {"n": o["n"], "why": e.why}
                 out["refused"].append(f"{pid} ({e.why})")
             continue
         ent["added"] = int(time.time())
+        was = lst["projects"].get(pid)
+        if isinstance(was, dict) and was.get("path") and not ent.get("path") and not ADMIN_MODE:
+            drop_pointer(conf["folder"], pid)   # approved again WITHOUT "lives at": the old pointer file goes
         lst["projects"][pid] = ent
         lst["refused"].pop(pid, None)
         lst["last"] = ent["n"]
         out["added"].append(pid)
         out["new"].append(f"{pid} ({ent['repo']})")
-        _log(p, f"accepted {pid} repo={ent['repo']} n={ent['n']} key={o['a']['id'][:12]}")
+        _log(p, f"accepted {pid} repo={ent['repo']} n={ent['n']} key={o['a']['id'][:12]}"
+             + (f" lives-at={ent['path']}" if ent.get("path") else ""))
     lst["refused"] = dict(sorted(lst["refused"].items(), key=lambda kv: -kv[1]["n"])[:MAX_LIST])
     _save_private(p["list"], lst)
+    if not ADMIN_MODE:
+        write_view(conf["folder"], lst)   # T-053: PROJECTS.md, a view only (never read back)
     if upd is not None and not ADMIN_MODE:
         _save_private(p["offer_upd"], upd)   # T-033: the admin copy takes it in `admin-update` (checks it all itself)
     if not hold and upd is not None:
@@ -1429,6 +1613,9 @@ def sync(conf: dict, p: dict, quiet: bool = False, hold: bool = False, take_offe
             print(f"A helper update was NOT installed ({out['update']}); this helper stays.")
         print(f"Projects that may run on this machine: {len(lst['projects'])}"
               + ("" if not lst["projects"] else " (" + ", ".join(sorted(lst["projects"])) + ")"))
+        for pid, ent in sorted(lst["projects"].items()):
+            if isinstance(ent, dict) and ent.get("path"):
+                print(f"  {pid}: lives at {ent['path']} ({where(conf['folder'], pid, ent)})")
     return out
 
 
@@ -1654,10 +1841,42 @@ def _loop_log(p: dict, line: str) -> None:
         pass
 
 
+_NO_PLACES = [False]   # a hub from before helper 12 refused the "places" field: not sent again until this restarts
+
+
+def places_field(conf: dict, p: dict | None = None) -> dict:
+    """T-053b: {"items": [{"id", "v": here | elsewhere | missing}]} for the projects THIS computer's own list allows
+    (the trusted list, never a folder's files). Only stats the folders (where()); a pointed-to folder is never opened.
+    No path goes out: the hub knows it from the owner's signed approval."""
+    try:
+        lst = load_list(p or _paths())["projects"]
+        base = str(conf.get("folder") or "")
+        items = [{"id": pid, "v": where(base, pid, ent)} for pid, ent in sorted(lst.items())
+                 if isinstance(ent, dict) and _ID.fullmatch(pid)][:MAX_PLACES]
+    except (OSError, ValueError, KeyError):
+        items = []
+    return {"items": items}
+
+
 def beat_fields(conf: dict, rep: dict, every: int, loop: bool, sha: str | None = None) -> dict:
     folder = str(conf.get("folder") or "")
-    return {"kind": "check", "machine": conf["machine"], "helper": sha or self_sha(), "report": rep,
-            "health": health(folder), "beat": {"boot": boot_time(), "every": every, "loop": loop}}
+    f = {"kind": "check", "machine": conf["machine"], "helper": sha or self_sha(), "report": rep,
+         "health": health(folder), "beat": {"boot": boot_time(), "every": every, "loop": loop}}
+    if not _NO_PLACES[0]:
+        f["places"] = places_field(conf)
+    return f
+
+
+def send_check(conf: dict, p: dict, f: dict) -> None:
+    """send() of a check; a hub that doesn't know "places" yet (refused "bad") gets it again without that field."""
+    try:
+        send(conf["hub"], "/mx/check", p, f)
+    except HelperError as err:
+        if "places" not in f or err.word != "bad":
+            raise
+        f.pop("places")
+        send(conf["hub"], "/mx/check", p, f)
+        _NO_PLACES[0] = True   # only once the plain check was taken: the field was the problem (an older hub)
 
 
 def loop(a) -> int:
@@ -1682,7 +1901,7 @@ def loop(a) -> int:
             rep, rep_at = report(str(conf.get("folder") or "")), time.time()
         wait = every * 60
         try:
-            send(conf["hub"], "/mx/check", p, beat_fields(conf, rep, every, True, sha))
+            send_check(conf, p, beat_fields(conf, rep, every, True, sha))
             word = "ok"
         except HelperError as err:
             word = err.word or "net"
@@ -1856,8 +2075,8 @@ def autostart(a) -> int:
         if not install_autostart(p):
             return 1
     try:   # the machine's row shows it at once (a check by hand: no offers, no updates here)
-        send(conf["hub"], "/mx/check", p, beat_fields(conf, report(str(conf.get("folder") or "")),
-                                                      _every(conf.get("every")), False))
+        send_check(conf, p, beat_fields(conf, report(str(conf.get("folder") or "")),
+                                        _every(conf.get("every")), False))
     except HelperError as err:
         print(f"(Couldn't tell the hub now: {err} It hears it at the next heartbeat or check.)")
     return 0
@@ -2601,7 +2820,7 @@ def install(a) -> int:
     f = beat_fields(conf, report(str(conf.get("folder") or "")), _every(conf.get("every")), False)
     f["install"] = {"list": st["head"][:12] if st else "", "items": items}
     try:
-        send(conf["hub"], "/mx/check", p, f)
+        send_check(conf, p, f)
     except HelperError as err:
         if str(err) != ERRORS["bad"]:
             raise
@@ -4120,7 +4339,7 @@ def check(_a) -> int:
     folder = str(conf.get("folder") or "")
     rep = report(folder)
     f = beat_fields(conf, rep, _every(conf.get("every")), False)
-    send(conf["hub"], "/mx/check", p, f)
+    send_check(conf, p, f)
     print("Sent to the hub.")
     show(rep)
     show_health(f["health"])
@@ -4178,6 +4397,72 @@ def reset_counter(_a) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- T-054: what pins a folder (read-only, this user only)
+def pins_seen(folder: str) -> list:
+    """[{kind, name, scope}] of what THIS user's computer shows that names `folder`: this user's systemd user units,
+    crontab lines, launchd agents, scheduled tasks (Windows), and shortcut links in the home folder. Read-only: it only
+    lists and reads this user's own unit / task definitions, never changes one, never opens `folder`. Another user's
+    services are not visible here (and not listed); a system-wide unit that names it is listed as scope "system"."""
+    out: list = []
+    paths = {folder, os.path.realpath(folder)}
+
+    def names(text: str) -> bool:
+        return any(x and x in text for x in paths)
+
+    def scan_dir(d: str, kind: str, scope: str, exts: tuple) -> None:
+        try:
+            ents = sorted(os.listdir(d))[:500]
+        except OSError:
+            return
+        for n in ents:
+            f = os.path.join(d, n)
+            try:
+                if n.endswith(exts) and os.path.isfile(f) and os.path.getsize(f) < 200_000:
+                    with open(f, encoding="utf-8", errors="replace") as fh:
+                        if names(fh.read()):
+                            out.append({"kind": kind, "name": _short(n), "scope": scope})
+            except OSError:
+                continue
+    home = os.path.expanduser("~")
+    scan_dir(os.path.join(home, ".config", "systemd", "user"), "service", "user", (".service", ".timer"))
+    scan_dir("/etc/systemd/system", "service", "system", (".service", ".timer"))
+    scan_dir(os.path.join(home, "Library", "LaunchAgents"), "launch agent", "user", (".plist",))
+    if shutil.which("crontab"):
+        c, so, _ = _run(["crontab", "-l"], timeout=10)
+        if c == 0:
+            out += [{"kind": "cron line", "name": _short(l.strip()[:30]), "scope": "user"} for l in so.splitlines()
+                    if not l.lstrip().startswith("#") and names(l)]
+    if os.name == "nt":
+        c, so, _ = _run(["schtasks", "/query", "/fo", "csv", "/v"], timeout=60)
+        if c == 0:
+            for l in so.splitlines():
+                if names(l):
+                    out.append({"kind": "scheduled task", "name": _short(l.split('","')[0].strip('"')), "scope": "user"})
+    try:
+        for n in sorted(os.listdir(home))[:300]:
+            f = os.path.join(home, n)
+            if os.path.islink(f) and os.path.realpath(f) in paths:
+                out.append({"kind": "shortcut", "name": _short(n), "scope": "user"})
+    except OSError:
+        pass
+    return out[:50]
+
+
+def pins(a) -> int:
+    """`homehub.py pins <folder> [--json]`: print what this computer shows that names the folder. Changes nothing."""
+    folder = os.path.abspath(os.path.expanduser(a.folder))
+    seen = pins_seen(folder)
+    if a.json:
+        print(json.dumps(seen))
+    elif not seen:
+        print("This computer shows no service, scheduled task or shortcut for that folder.")
+    else:
+        print("This computer shows:")
+        for x in seen:
+            print(f"  - {x['kind']} {x['name']} ({'system-wide' if x['scope'] == 'system' else 'this user'})")
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="homehub.py", description="HomeHub machine helper (S5a + S5b + T-031).")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -4189,6 +4474,9 @@ def parser() -> argparse.ArgumentParser:
     e.add_argument("--keys", default=None, help="the approval keys' fingerprints your approval page showed (comma)")
     e.add_argument("--yes", action="store_true", help="take the defaults without asking")
     e.add_argument("--no-autostart", action="store_true", help="don't start the helper by itself")
+    pn = sub.add_parser("pins", help="list what this computer shows that names a project folder (read-only; T-054)")
+    pn.add_argument("folder")
+    pn.add_argument("--json", action="store_true")
     sub.add_parser("check", help="send the environment report again and pick up projects you approved")
     ap_ = sub.add_parser("approver", help="pin your approval page's keys from GitHub (asks a typed yes)")
     ap_.add_argument("--repo", default=None, help="org/name of your approval page's repository (default: ask)")
@@ -4231,7 +4519,7 @@ def main(argv: list | None = None) -> int:
         return {"enrol": enrol, "check": check, "approver": approver, "reset-counter": reset_counter,
                 "autostart": autostart, "loop": loop, "install": install, "admin": admin,
                 "admin-setup": admin_setup, "admin-update": admin_update, "admin-loop": admin_loop,
-                "admin-service": admin_service}[a.cmd](a)
+                "admin-service": admin_service, "pins": pins}[a.cmd](a)
     except HelperError as err:
         print(f"Not done: {err}", file=sys.stderr)
         return 1

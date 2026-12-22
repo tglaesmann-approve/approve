@@ -75,8 +75,24 @@
       return "SHA256:" + btoa(s).replace(/=+$/, "");
     });
   }
+  // T-053 "lives at": the same shape rule as homehub/machines.py + the helper's path_shape_ok (printable ASCII,
+  // absolute /... or X:\..., no empty / . / .. part, no trailing separator); the machine checks the rest itself
+  function pathOk(p) {
+    if (typeof p !== "string" || p.length < 2 || p.length > 240 || !/^[\x20-\x7e]+$/.test(p)) { return false; }
+    var parts;
+    if (p.charAt(0) === "/") {
+      if (p.indexOf("\\") >= 0) { return false; }
+      parts = p.slice(1).split("/");
+    } else if (/^[A-Za-z]:\\/.test(p)) {
+      if (/[:*?"<>|\/]/.test(p.slice(3))) { return false; }
+      parts = p.slice(3).split("\\");
+    } else { return false; }
+    return parts.every(function (x) { return x && x !== "." && x !== ".." && x === x.replace(/[ .]+$/, ""); });
+  }
   function challenge(o) {
-    var body = canonical({ key: o.k, machine: o.m, n: o.n, project: o.p, repo: o.r, t: o.t });
+    var c = { key: o.k, machine: o.m, n: o.n, project: o.p, repo: o.r, t: o.t };
+    if (o.at) { c.path = o.at; }   // only when given: without one, exactly the old bytes
+    var body = canonical(c);
     return sha256(enc.encode(CTX + "\n" + body));
   }
   function updateChallenge(u) {
@@ -195,6 +211,8 @@
   }
 
   function say(el, text) { el.textContent = text; el.hidden = !text; }
+  // T-052: a commit id shows 7 characters; the full id is one tap away (the <details> around it: <id>-s = the short)
+  function shortId(id, full) { $(id).textContent = full; $(id + "-s").textContent = String(full).slice(0, 7); }
 
   // one approval passkey answer over ch -> {id, cd, ad, sig} (throws when it isn't one of this repo's keys)
   function assertWith(keys, ch) {
@@ -235,6 +253,9 @@
 
   function showAsk(o, keys) {
     $("approve").hidden = false;
+    // ONE plain sentence first (names as the hub gave them: untrusted, shown as text; the ids are under Details)
+    $("a-lead").textContent = "You're allowing " + (o.mn || o.m) + " to work on " + (o.pn || o.p) + ".";
+    cancelBtn("a-no", keys);
     $("a-p").textContent = o.p;
     $("a-pn").textContent = o.pn ? "(" + o.pn + ")" : "";
     $("a-r").textContent = o.r;
@@ -266,12 +287,20 @@
     }
     say($("a-warn"), warn.join(" "));
     go.addEventListener("click", function () {
+      var at = String($("a-at").value || "").trim();
+      if (at && !pathOk(at)) {
+        say(bad, "\"Lives at\" must be a full path like /srv/hub/src or C:\\Finance (no .., no odd characters, " +
+            "no slash at the end). Nothing was signed.");
+        return;
+      }
+      o.at = at;
       go.disabled = true;
       say(bad, "");
       challenge(o).then(function (ch) {
         return assertWith(keys, ch);
       }).then(function (a) {
         var answer = { v: 2, machine: o.m, key: o.k, project: o.p, repo: o.r, n: o.n, t: o.t, a: a };
+        if (o.at) { answer.path = o.at; }
         var url = keys.hub + BACK + "#a=" + b64u(enc.encode(JSON.stringify(answer)));
         $("a-back").href = url;
         $("a-done").hidden = false;
@@ -297,8 +326,16 @@
     return { machines: ms.sort(), mn: mn };
   }
 
+  // "No, cancel" = back to the hub's Projects page (nothing was signed); only when the hub's address is known
+  function cancelBtn(id, keys) {
+    var b = $(id);
+    if (!keys) { b.hidden = true; return; }
+    b.addEventListener("click", function () { location.assign(keys.hub + "/home/mystuff/projects"); });
+  }
+
   function showAction(x, keys) {
     $("act").hidden = false;
+    cancelBtn("x-no", keys);
     $("x-count").textContent = x.machines.length === 1 ? "1 computer" : x.machines.length + " computers";
     x.machines.forEach(function (id) { var li = document.createElement("li"); li.textContent = id; $("x-m").appendChild(li); });
     $("x-mn").textContent = x.mn || "(none)";
@@ -361,6 +398,7 @@
     var rv = x.revoke !== undefined;
     $(rv ? "grv" : "grant").hidden = false;
     var pre = rv ? "v-" : "g-";
+    cancelBtn(pre + "no", keys);
     x.machines.forEach(function (id) { var li = document.createElement("li"); li.textContent = id; $(pre + "m").appendChild(li); });
     $(pre + "mn").textContent = x.mn || "(none)";
     if (rv) {
@@ -481,7 +519,31 @@
     copyable("m-onb", "m-copy-onb");
     copyable("m-chk", "m-copy-chk");
     var page = location.origin + location.pathname.replace(/[^/]*$/, "");
+    // T-052 (owner 2026-12-20: "A drop down for selecting the operating system. Changing the whole page contents to
+    // match."): the choice swaps every [data-os] part of the set-up; remembered on this device; else this device's OS
+    var os = $("m-os"), OSES = ["windows", "linux", "mac", "winhelper"];
+    var showOs = function () {
+      Array.prototype.forEach.call(document.querySelectorAll("#machine [data-os]"), function (e) {
+        e.hidden = e.getAttribute("data-os").split(" ").indexOf(os.value) < 0;
+      });
+      // no onboarding package in this repository: Windows falls back to the helper alone (as before)
+      $("m-onb-box").hidden = os.value !== "windows" || !ob;
+      $("m-win-box").hidden = !(os.value === "winhelper" || (os.value === "windows" && !ob));
+    };
+    var saved = "";
+    try { saved = String(window.localStorage.getItem("hh-os") || ""); } catch (e) { saved = ""; }
+    if (OSES.indexOf(saved) < 0) {
+      var ua = String(navigator.userAgent || "") + " " + String(navigator.platform || "");
+      saved = /Win/.test(ua) ? "windows" : /Mac|iPhone|iPad/.test(ua) ? "mac" : /Linux|X11|CrOS|Android/.test(ua) ? "linux" : "windows";
+    }
+    os.value = saved;
+    os.addEventListener("change", function () {
+      try { window.localStorage.setItem("hh-os", os.value); } catch (e) { /* a private window: not remembered */ }
+      showOs();
+    });
+    showOs();
     $("m-check").addEventListener("click", function () {   // T-033: no code = check a Windows computer again
+      var bad = $("c-bad");
       say(bad, "");
       if (!ob || !helper) { say(bad, ONBOARD + " or " + HELPER + " isn't in this repository: upload both first."); return; }
       if (!keys || keys.keys.length < 2) { say(bad, "approver-key.json needs your two approval passkeys first."); return; }
@@ -529,6 +591,7 @@
         $("m-fps").textContent = fps.join("  ");
         $("m-out").hidden = false;
         $("m-other").hidden = false;
+        showOs();
       });
     });
   }
@@ -547,8 +610,8 @@
         rows = Array.isArray(rows) ? rows : [];
         var hexs = rows.map(function (x) { return x && x.sha; })
           .filter(function (x) { return typeof x === "string" && /^[0-9a-f]{40}$/.test(x); });
-        if (!hexs.length) { $("u-commit").textContent = "(GitHub didn't say)"; return; }
-        $("u-commit").textContent = hexs[0].slice(0, 12);
+        if (!hexs.length) { $("u-commit-s").textContent = $("u-commit").textContent = "(GitHub didn't say)"; return; }
+        shortId("u-commit", hexs[0]);
         // the commit's message (text only): the publisher writes "helper from HomeHub <sha>" there = the source commit
         var msg = rows[0] && rows[0].commit && typeof rows[0].commit.message === "string" ? rows[0].commit.message : "";
         $("u-msg").textContent = msg.split("\n")[0].slice(0, 200) || "(no message)";
@@ -559,7 +622,8 @@
         var go = $("u-review");
         go.href = window.HHReview.link(SRC, base, hexs[0], "helper");
         go.hidden = false;
-      }).catch(function () { $("u-commit").textContent = "(GitHub didn't answer)"; });
+        $("u-bar").hidden = false;
+      }).catch(function () { $("u-commit-s").textContent = $("u-commit").textContent = "(GitHub didn't answer)"; });
   }
 
   function helperUpdate(keys, helper) {
@@ -618,9 +682,28 @@
     location.assign(url);
   }
 
+  // T-075: "page files from HomeHub <sha>, <time>": homehub-sync.json is written by the sync workflow in THIS repo
+  // ({sha, prev, t}); shown as text only, shapes checked, the link is built from a FIXED github.com address + the
+  // checked hex. Display only: nothing here is signed, and a missing / odd file shows nothing.
+  function showSynced() {
+    return fetch("homehub-sync.json", { cache: "no-store", credentials: "omit" }).then(function (r) {
+      return r.ok ? r.json() : null;
+    }).then(function (d) {
+      var hex40 = /^[0-9a-f]{7,40}$/;
+      if (!d || typeof d.sha !== "string" || !hex40.test(d.sha) || typeof d.t !== "number" || !(d.t > 1e9 && d.t < 4e9)) { return; }
+      $("sy-sha").textContent = d.sha.slice(0, 7);
+      $("sy-t").textContent = new Date(d.t * 1000).toLocaleString();
+      var base = "https://github.com/tglaesmann/HomeHub/";
+      $("sy-cmp").href = (typeof d.prev === "string" && hex40.test(d.prev) && d.prev !== d.sha)
+        ? base + "compare/" + d.prev + "..." + d.sha : base + "commit/" + d.sha;
+      $("synced").hidden = false;
+    }).catch(function () {});
+  }
+
   // ---------------------------------------------------------------- start
   function start() {
     if (testCopy) { $("test").hidden = false; }
+    showSynced();
     if (!onPages && !testCopy) {
       $("wrongsite").hidden = false;
       $("s-go").disabled = true;
@@ -661,8 +744,15 @@
       } else if (frag.length > 1) {
         $("broken").hidden = false;   // a fragment that isn't a whole, well-formed request: never silent
       } else {
-        $("nothing").hidden = false;
-        if (!keys || keys.keys.length < 2) { $("setup").open = true; }
+        // T-052: one view at a time (?show=...); a form, a command or a button gets its own view, never a fold
+        var VIEWS = { machine: "machine", check: "check", update: "update", keys: "setup", about: "about" };
+        var want = new URLSearchParams(location.search).get("show") || "";
+        if (Object.prototype.hasOwnProperty.call(VIEWS, want)) {
+          $(VIEWS[want]).hidden = false;
+        } else {
+          $("nothing").hidden = false;
+          if (!keys || keys.keys.length < 2) { $("setup").hidden = false; }   // the first step, right there
+        }
       }
       setup(keys);
       machineSetup(keys, helper, ob);

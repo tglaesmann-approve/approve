@@ -9,8 +9,7 @@
 body { margin: 0; background: var(--bg); color: var(--ink); font: 18px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
 main { max-width: 720px; margin: 0 auto; padding: 16px; overflow-wrap: anywhere; }
 h1 { font-size: 28px; margin: 8px 0 12px; }
-h2 { font-size: 22px; margin: 24px 0 8px; display: inline; }
-section > h2 { display: block; }
+h2 { font-size: 22px; margin: 24px 0 8px; }
 .muted { color: var(--muted); }
 .small { font-size: 16px; }
 .err { color: var(--err); font-weight: 600; }
@@ -24,9 +23,39 @@ button:disabled { opacity: .5; cursor: default; }
 input, textarea, select { font: inherit; font-size: 16px; width: 100%; max-width: 100%; padding: 10px; border: 1px solid var(--line);
                   border-radius: 8px; background: transparent; color: inherit; }
 textarea { font-family: ui-monospace, Menlo, Consolas, monospace; min-height: 200px; }
+.lead { font-size: 20px; font-weight: 600; margin: 8px 0 12px; }
 label { display: block; font-weight: 600; margin-top: 12px; }
-details { margin: 24px 0; border-top: 1px solid var(--line); padding-top: 8px; }
-summary { cursor: pointer; min-height: 48px; display: list-item; padding: 8px 0; }
+/* T-052 layout standard (docs/rules/web-pages.md "Page layout rules", owner 2026-12-20). FOLD = a 48px button row:
+   chevron, the words, Show / Hide; never a heading inside; only short optional notes (forms, commands and buttons
+   get their own view: ?show=...). ROW = 56-64px with a chevron. BAR = ONE filled button pinned to the bottom of the
+   screen with one "what happens" line above it. */
+details { margin: 16px 0; }
+summary { cursor: pointer; display: block; position: relative; list-style: none; min-height: 48px; padding: 11px 64px 11px 40px;
+          border: 1px solid var(--line); border-radius: 8px; font-weight: 600; color: var(--accent); }
+summary::-webkit-details-marker { display: none; }
+summary::before { content: ""; position: absolute; left: 16px; top: 19px; width: 8px; height: 8px;
+                  border-right: 2.5px solid currentColor; border-bottom: 2.5px solid currentColor; transform: rotate(-45deg); }
+details[open] > summary::before { transform: rotate(45deg); top: 16px; }
+summary::after { content: "Show"; position: absolute; right: 14px; top: 11px; font-weight: 400; font-size: 16px; color: var(--muted); }
+details[open] > summary::after { content: "Hide"; }
+details[open] > summary { margin-bottom: 8px; }
+details.fullid { margin: 0; }
+details.fullid > summary { border: 0; padding-left: 28px; color: var(--ink); font-weight: 400; }
+details.fullid > summary::before { left: 4px; }
+.rows { border-top: 1px solid var(--line); margin: 12px 0; }
+a.row { display: block; position: relative; min-height: 60px; padding: 14px 40px 14px 0; border-bottom: 1px solid var(--line);
+        text-decoration: none; font-weight: 600; }
+a.row span { display: block; font-weight: 400; font-size: 16px; color: var(--muted); }
+a.row::after { content: "\203A"; position: absolute; right: 8px; top: 50%; transform: translateY(-50%); font-size: 26px; color: var(--muted); }
+.backrow { margin: 8px 0 0; }
+a.back { display: inline-block; min-height: 48px; padding: 12px 0; font-weight: 600; text-decoration: none; }
+button.wide, a.btn.wide { width: 100%; }
+.bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 5; background: var(--bg); border-top: 1px solid var(--line);
+       padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); }
+.bar > * { max-width: 688px; margin-left: auto; margin-right: auto; }
+.bar .what { margin-top: 0; margin-bottom: 8px; font-size: 16px; color: var(--muted); }
+.bar button, .bar a.btn { display: block; width: 100%; text-align: center; }
+main:has(section:not([hidden]) .bar:not([hidden])) { padding-bottom: 180px; }
 [hidden] { display: none !important; }
 a { color: var(--accent); }
 /* T-032 review mode: files, packages, diffs (mobile first, 390 px) */

@@ -13,9 +13,11 @@
 <body>
 <main>
 <h1>HomeHub approvals</h1>
-<p class="muted">This page lets a computer of yours run one of your projects. It lives on GitHub, in an organization of
-yours that holds only this page; your home hub can't change it. The passkeys you use here ("HomeHub approvals") exist
-only for this website.</p>
+<p class="muted">Your computers do only what you approve here, with your "HomeHub approvals" passkey. This page lives
+on GitHub; your home hub can't change it. <a href="?show=about">What am I approving?</a></p>
+
+<p id="synced" class="muted small" hidden>Page files from HomeHub <code id="sy-sha"></code>, <span id="sy-t"></span>.
+<a id="sy-cmp" href="#" rel="noopener noreferrer">What changed</a></p>
 
 <p id="test" class="warn" hidden>Test copy: this page isn't on github.io, so no machine will take an approval made
 here.</p>
@@ -24,7 +26,8 @@ here.</p>
 
 <section id="approve" hidden>
 <h2>Approve a project for a machine</h2>
-<p>Your hub asks you to allow:</p>
+<p id="a-lead" class="lead"></p>
+<details class="fold"><summary>Details</summary>
 <dl class="facts">
 <dt>Project</dt><dd><code id="a-p"></code> <span class="muted" id="a-pn"></span></dd>
 <dt>Repository on GitHub</dt><dd><code id="a-r"></code></dd>
@@ -33,15 +36,23 @@ here.</p>
 <dt>Approval number</dt><dd id="a-n"></dd>
 <dt>Asked at</dt><dd id="a-t"></dd>
 </dl>
-<p class="muted small">Only the ids, the repository, the machine's key, the number and the time are signed; the
-names in brackets come from your hub and are only shown. The machine checks every signed value itself. The project
-id and repository must be the ones you meant, and the machine's key must match what its helper printed when you set
-it up (also on its row on My Stuff -&gt; Projects).</p>
-<p class="muted small">One approval per machine at a time: approval links your hub shows together share one number,
-so only the first one you send counts. For the next one, go back to the project's page and start again.</p>
+<p class="muted small">Check the project, the repository and the machine's key (also on its row on My Stuff -&gt;
+Projects). One approval per machine at a time: only the first one you send counts.</p>
+</details>
+<details class="fold" id="a-at-box"><summary>Lives somewhere else already? (optional)</summary>
+<label for="a-at">Lives at: the project's folder on that machine</label>
+<input id="a-at" type="text" maxlength="240" autocomplete="off" autocapitalize="off" spellcheck="false"
+placeholder="/srv/hub/src or C:\Finance">
+<p class="muted small">Empty = the project gets its own folder in the machine's projects folder. A full path = the
+machine keeps only a pointer to that folder (it never moves, copies or opens it); the path is signed too, and the
+machine refuses it if the folder isn't there or is a link. Machines on a HomeHub program older than version 11
+refuse a path: update that computer first.</p>
+</details>
 <p id="a-warn" class="warn" hidden></p>
 <p id="a-bad" class="err" role="alert" hidden></p>
-<p><button id="a-go" type="button">Approve with my approval passkey</button></p>
+<p><button id="a-no" type="button" class="quiet wide">No, cancel</button></p>
+<div class="bar"><p class="what">Your approval passkey signs this. The machine checks the signature itself.</p>
+<button id="a-go" type="button">Yes, allow it</button></div>
 <p id="a-done" hidden>Approved. Taking you back to your hub... <a id="a-back" href="#" rel="noopener noreferrer">Go back to
 the hub</a></p>
 </section>
@@ -57,15 +68,15 @@ the hub</a></p>
 Nothing can be authorized here: an install list must live where this page can read it (ask the PM).</p>
 <p id="rv-main" class="err" role="alert" hidden></p>
 <p id="rv-big" class="warn" hidden></p>
+<p id="rv-lead" class="lead" hidden></p>
 <div id="rv-body">
-<p id="rv-intro" class="muted small">Everything below comes from GitHub (this page asks api.github.com itself, without a sign-in),
-never from your hub. The link only names the repository and the two versions; look at what changed, then authorize
-exactly the new version.</p>
+<p id="rv-intro" class="muted small">Everything below comes from GitHub, never from your hub: look at what changed,
+then authorize exactly the new version.</p>
 <dl class="facts">
 <dt>What</dt><dd id="rv-kind"></dd>
 <dt>Repository on GitHub</dt><dd><code id="rv-repo"></code></dd>
-<dt>Old version (commit)</dt><dd><code id="rv-base"></code></dd>
-<dt>New version (commit) - the one you authorize</dt><dd><code id="rv-head"></code></dd>
+<dt>Old version (commit)</dt><dd><details class="fullid"><summary><code id="rv-base-s"></code></summary><code id="rv-base"></code></details></dd>
+<dt>New version (commit) - the one you authorize</dt><dd><details class="fullid"><summary><code id="rv-head-s"></code></summary><code id="rv-head"></code></details></dd>
 <dt>Must be on the main branch</dt><dd><code id="rv-branch"></code></dd>
 </dl>
 <dl class="facts" id="rv-hfacts" hidden>
@@ -110,7 +121,8 @@ computer takes exactly the new version and checks the signature itself with the 
 <div id="rv-unseen" class="warn" hidden><p id="rv-unseen-t"></p>
 <label class="tick"><input type="checkbox" id="rv-checked"> I checked them on github.com</label></div>
 <p id="rv-bad" class="err" role="alert" hidden></p>
-<p><button id="rv-go" type="button" disabled>Authorize this exact version</button></p>
+<div class="bar" id="rv-bar"><p class="what" id="rv-what">Signs exactly the new version above. Nothing else.</p>
+<button id="rv-go" type="button" disabled>Yes, authorize this version</button></div>
 <p id="rv-done" hidden>Authorized. Taking you back to your hub... <a id="rv-hub" href="#" rel="noopener noreferrer">Go back to
 the hub</a></p>
 </div>
@@ -118,9 +130,12 @@ the hub</a></p>
 
 <section id="act" hidden>
 <h2>Send an action to your computers</h2>
-<p>Pick ONE action from this fixed list. Your approval passkey signs exactly that action, for exactly these computers,
-valid for the time you pick. Each computer checks the signature with the passkeys it pinned and runs only its own
-built-in code for it; the hub only passes it on (it can hold it back, never change it).</p>
+<p class="lead">You're choosing ONE action for your computers. Pick it below, then say yes.</p>
+<details class="fold"><summary>How it is checked</summary>
+<p class="muted small">Your approval passkey signs exactly that action, for exactly these computers, valid for the
+time you pick. Each computer checks the signature with the passkeys it pinned and runs only its own built-in code for
+it; the hub only passes it on (it can hold it back, never change it).</p>
+</details>
 <dl class="facts">
 <dt>Computers</dt><dd><b id="x-count"></b><ul id="x-m" class="xids"></ul>
 <span class="muted small">Names, as the hub named them (unchecked): <span id="x-mn"></span></span></dd>
@@ -141,17 +156,23 @@ the admin items of your install list; "Take the update you approved" = the newes
 <select id="x-valid"><option value="15">15 minutes</option><option value="60">1 hour</option>
 <option value="1440">24 hours</option></select></p>
 <p id="x-bad" class="err" role="alert" hidden></p>
-<p><button id="x-go" type="button">Sign it with my approval passkey</button></p>
+<p><button id="x-no" type="button" class="quiet wide">No, cancel</button></p>
+<div class="bar"><p class="what">Your approval passkey signs this ONE action. The computers check it themselves.</p>
+<button id="x-go" type="button">Yes, send it</button></div>
 <p id="x-done" hidden>Signed. Taking you back to your hub...</p>
 </section>
 
 <section id="grant" hidden>
 <h2>Give a standing permission: pause NordVPN</h2>
-<p>Your approval passkey signs ONE permission: your hub (and the AIs you connected to it) may pause NordVPN on exactly
-these computers, within the limits you pick here, until it ends - without asking you each time. Nothing else: every
-other action still needs its own signature. Each computer checks the signature and counts the pauses ITSELF (the hub
-can't widen it); a pause still turns NordVPN back on by itself; every pause is logged and sent to your phone. Revoke
-it any time from the machine's row on your hub (signed here again).</p>
+<p class="lead">You're letting your hub pause NordVPN on these computers without asking you each time, within the
+limits you pick below, until the permission ends.</p>
+<details class="fold"><summary>What this covers</summary>
+<p class="muted small">Your approval passkey signs ONE permission: your hub (and the AIs you connected to it) may pause
+NordVPN on exactly these computers. Nothing else: every other action still needs its own signature. Each computer
+checks the signature and counts the pauses ITSELF (the hub can't widen it); a pause still turns NordVPN back on by
+itself; every pause is logged and sent to your phone. Revoke it any time from the machine's row on your hub (signed
+here again).</p>
+</details>
 <dl class="facts">
 <dt>Computers</dt><dd><ul id="g-m" class="xids"></ul>
 <span class="muted small">Names, as the hub named them (unchecked): <span id="g-mn"></span></span></dd>
@@ -166,29 +187,36 @@ it any time from the machine's row on your hub (signed here again).</p>
 <select id="g-valid"><option value="1">1 day</option><option value="7" selected>7 days</option>
 <option value="30">30 days</option><option value="90">90 days</option></select></p>
 <p id="g-bad" class="err" role="alert" hidden></p>
-<p><button id="g-go" type="button">Sign the permission with my approval passkey</button></p>
+<p><button id="g-no" type="button" class="quiet wide">No, cancel</button></p>
+<div class="bar"><p class="what">Your approval passkey signs this ONE permission, within these limits, until it ends.</p>
+<button id="g-go" type="button">Yes, allow it</button></div>
 <p id="g-done" hidden>Signed. Taking you back to your hub...</p>
 </section>
 
 <section id="grv" hidden>
 <h2>Revoke a standing permission</h2>
-<p>Your approval passkey signs the end of permission number <b id="v-g"></b> for these computers. Each computer ends it
-for good when it receives this; the hub stops using it at once.</p>
-<p>It allowed (as your hub says it): <b id="v-what"></b></p>
+<p class="lead">You're ending the permission that lets your hub pause NordVPN without asking you. It allowed (as
+your hub says it): <b id="v-what"></b></p>
+<p class="muted small">Each computer ends it for good when it receives this; the hub stops using it at once.
+Permission number <b id="v-g"></b>.</p>
 <dl class="facts">
 <dt>Computers</dt><dd><ul id="v-m" class="xids"></ul>
 <span class="muted small">Names, as the hub named them (unchecked): <span id="v-mn"></span></span></dd>
 </dl>
 <p id="v-bad" class="err" role="alert" hidden></p>
-<p><button id="v-go" type="button">Sign the revoke with my approval passkey</button></p>
+<p><button id="v-no" type="button" class="quiet wide">No, keep it</button></p>
+<div class="bar"><p class="what">Your approval passkey signs this. It ends the permission on these computers for good.</p>
+<button id="v-go" type="button">Yes, end it</button></div>
 <p id="v-done" hidden>Signed. Taking you back to your hub...</p>
-<p><b>If you think your hub was broken into</b>, a broken hub could hold this revoke back: ALSO add the number to the
-file <code id="v-fname"></code> in this repository on GitHub (next to approver-key.json; make it if it isn't there).
-Every computer reads it from GitHub within the hour, without the hub. With no file yet, its whole content is:</p>
+<details class="fold"><summary>If you think your hub was broken into</summary>
+<p>A broken hub could hold this revoke back: ALSO add the number to the file <code id="v-fname"></code> in this
+repository on GitHub (next to approver-key.json; make it if it isn't there). Every computer reads it from GitHub within
+the hour, without the hub. With no file yet, its whole content is:</p>
 <p><textarea id="v-file" rows="2" readonly></textarea></p>
 <p class="muted small">With a file already there, add the number inside the brackets after "revoked", separated by a
 comma, e.g. {"v": 1, "revoked": [111, 222]}. "since": a time (unix seconds) also ends every permission signed before
 it, e.g. {"v": 1, "revoked": [], "since": 1798000000}.</p>
+</details>
 </section>
 
 <section id="broken" hidden>
@@ -198,12 +226,18 @@ it, e.g. {"v": 1, "revoked": [], "since": 1798000000}.</p>
 
 <section id="nothing" hidden>
 <h2>Nothing to approve</h2>
-<p>Open this page from a project's page on your hub (My Stuff -&gt; Projects -&gt; a project -&gt; May run on). To set it
-up the first time, use "Make the approval passkeys" below, then "Set up a machine".</p>
+<p>Approvals start on your hub (My Stuff -&gt; Projects -&gt; a project -&gt; May run on). From here you can:</p>
+<nav class="rows" aria-label="What you can do here">
+<a class="row" href="?show=machine">Set up a machine <span>with a set-up code from your hub</span></a>
+<a class="row" href="?show=check">Check a computer again <span>Windows, no code</span></a>
+<a class="row" href="?show=update">Update your computers <span>the HomeHub program</span></a>
+<a class="row" href="?show=keys">Make the approval passkeys <span>twice, once</span></a>
+</nav>
 </section>
 
-<details id="setup">
-<summary><h2>Make the approval passkeys (twice, once)</h2> <span class="muted small">(tap to open)</span></summary>
+<section id="setup" hidden>
+<p class="backrow"><a class="back" href="./">&larr; Approvals</a></p>
+<h2>Make the approval passkeys (twice, once)</h2>
 <p id="s-have" class="muted" hidden></p>
 <ol>
 <li>Type your hub's address (where this page sends you back after an approval).</li>
@@ -217,7 +251,7 @@ lists both. A machine pins both when you set it up, so losing one passkey never 
 <label for="s-hub">Your hub's address</label>
 <input id="s-hub" type="url" placeholder="https://home.example.com" autocomplete="off" autocapitalize="off" spellcheck="false">
 <p id="s-bad" class="err" role="alert" hidden></p>
-<p><button id="s-go" type="button">Make the approval passkey</button></p>
+<p><button id="s-go" type="button" class="wide">Make the approval passkey</button></p>
 <div id="s-out" hidden>
 <p>Fingerprint of the new key: <code id="s-fp"></code></p>
 <label for="s-json">approver-key.json</label>
@@ -226,87 +260,123 @@ lists both. A machine pins both when you set it up, so losing one passkey never 
 here on GitHub and commit: each machine drops it at its next check (no need to be there). Adding a key is different:
 a machine only trusts a new one after you run its <code>approver</code> step at that machine.</p>
 </div>
-</details>
+</section>
 
-<details id="machine">
-<summary><h2>Set up a machine</h2> <span class="muted small">(tap to open)</span></summary>
+<section id="machine" hidden>
+<p class="backrow"><a class="back" href="./">&larr; Approvals</a></p>
+<h2>Set up a machine</h2>
+<label for="m-os">The computer runs</label>
+<select id="m-os">
+<option value="windows">Windows</option>
+<option value="linux">Linux</option>
+<option value="mac">Mac</option>
+<option value="winhelper">Windows: the helper alone</option>
+</select>
 <ol>
 <li>On your hub: My Stuff -&gt; Projects -&gt; the machine -&gt; Set it up (with your code). It gives you a set-up code
-that works once, for 15 minutes. Then open THIS page from your own bookmark (your hub never links here for a
-set-up) and paste the code.</li>
-<li>Paste the code here. This page makes the line: it fetches the helper from THIS repository, computes its SHA-256
-itself, and adds the fingerprints of your approval passkeys.</li>
-<li>On the machine, open a terminal as the user who will run your projects (not an admin) and paste the line. It
-downloads the helper, runs it only when the hash matches, and pins exactly these passkeys from GitHub.</li>
+that works once, for 15 minutes. Open THIS page from your own bookmark (your hub never links here for a set-up).</li>
+<li>Paste the code below. This page fetches the helper from THIS repository, computes its SHA-256 itself and adds
+the fingerprints of your approval passkeys.</li>
+<li data-os="windows">On the computer, open a NORMAL PowerShell window (not as administrator) and paste the line.</li>
+<li data-os="winhelper">On the computer, open PowerShell as the user who will run your projects (not an admin) and
+paste the line.</li>
+<li data-os="linux mac">On the computer, open a terminal as the user who will run your projects (not an admin) and
+paste the line.</li>
 </ol>
 <label for="m-code">Set-up code from your hub</label>
 <input id="m-code" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="150">
 <p id="m-bad" class="err" role="alert" hidden></p>
-<p><button id="m-go" type="button">Make the set-up line</button></p>
+<p><button id="m-go" type="button" class="wide">Make the set-up line</button></p>
 <div id="m-out" hidden>
-<div id="m-onb-box" hidden>
-<label for="m-onb">Windows: the whole onboarding package (recommended)</label>
+<div id="m-onb-box" data-os="windows" hidden>
+<label for="m-onb">Windows: the whole onboarding package</label>
 <textarea id="m-onb" readonly rows="7"></textarea>
-<p><button id="m-copy-onb" type="button">Copy</button></p>
-<p class="muted small">Paste it in a NORMAL PowerShell window (not as administrator). It downloads onboard.ps1 from
-THIS repository and runs it only when its SHA-256 is the one this page computed. It installs Python for you if
-needed, sets up the helper, then checks this computer against your PLATFORM install list (only a version you
-authorized with your passkey here; the computer checks that itself): installs what is missing for you, keeps admin
-items waiting for your OK, opens each sign-in (Tailscale, GitHub, Claude Code) and tells your hub the result. At the
-end it offers an admin-only copy of the helper + SSH (key only, Tailscale only) so you can OK admin items from your
-phone. It never asks for a password: a Windows (UAC) prompt is yours to click.</p>
+<p><button id="m-copy-onb" type="button" class="wide">Copy</button></p>
+<details class="fold"><summary>What it does</summary>
+<p class="muted small">It downloads onboard.ps1 from THIS repository and runs it only when its SHA-256 is the one this
+page computed. It installs Python if needed, sets up the helper, checks this computer against your PLATFORM install
+list (only a version you authorized here), installs what is missing, keeps admin items waiting for your OK, opens each
+sign-in (Tailscale, GitHub, Claude Code) and tells your hub the result. At the end it offers an admin-only copy of the
+helper + SSH (key only, Tailscale only). It never asks for a password: a Windows (UAC) prompt is yours to click.</p>
+</details>
 </div>
-</div>
-<h3>Check this computer again (Windows, no code)</h3>
-<p class="muted small">Run the onboarding package again on a computer that is already set up: it takes a newer
-platform list you authorized, fills gaps and reports to your hub. Safe to run any time.</p>
-<p><button id="m-check" type="button">Make the check line</button></p>
-<div id="m-chk-out" hidden>
-<textarea id="m-chk" readonly rows="5" aria-label="Windows check line"></textarea>
-<p><button id="m-copy-chk" type="button">Copy</button></p>
 </div>
 <div id="m-other" hidden>
-<details>
-<summary>Other ways (Linux or Mac, or the helper alone on Windows)</summary>
+<div data-os="linux mac">
 <label for="m-unix">Linux or Mac</label>
 <textarea id="m-unix" readonly rows="7"></textarea>
-<p><button id="m-copy-unix" type="button">Copy</button></p>
+<p><button id="m-copy-unix" type="button" class="wide">Copy</button></p>
+</div>
+<div data-os="winhelper" id="m-win-box">
 <label for="m-win">Windows (PowerShell): the helper alone</label>
 <textarea id="m-win" readonly rows="7"></textarea>
-<p><button id="m-copy-win" type="button">Copy</button></p>
-</details>
+<p><button id="m-copy-win" type="button" class="wide">Copy</button></p>
+</div>
+<details class="fold"><summary>Details</summary>
 <dl class="facts">
 <dt>Helper version</dt><dd id="m-ver"></dd>
 <dt>Its SHA-256 (computed by this page)</dt><dd><code id="m-sha"></code></dd>
 <dt>Approval passkeys the machine will pin</dt><dd><code id="m-fps"></code></dd>
 </dl>
+</details>
 <p class="muted small">The line holds the one-time code: paste it only on that machine. Only run a set-up line you made
 yourself, here.</p>
 </div>
-</details>
+</section>
 
-<details id="update">
-<summary><h2>Update your computers</h2> <span class="muted small">(tap to open)</span></summary>
-<p>The usual way: "Update this computer" on a computer's row on your hub. From here: the newest version of the
-HomeHub program in this repository (<code>homehub_helper.py</code>, published here from HomeHub's own repository - never
-from the hub). One passkey tap approves it; your hub passes it on, and each computer installs it only if the file's
-SHA-256 is this one and its version is higher than the one it runs (it tests the new version first and keeps the
-previous one to fall back to).</p>
+<section id="check" hidden>
+<p class="backrow"><a class="back" href="./">&larr; Approvals</a></p>
+<h2>Check a computer again (Windows, no code)</h2>
+<p class="muted small">Run the onboarding package again on a computer that is already set up: it takes a newer
+platform list you authorized, fills gaps and reports to your hub. Safe to run any time.</p>
+<p id="c-bad" class="err" role="alert" hidden></p>
+<p><button id="m-check" type="button" class="wide">Make the check line</button></p>
+<div id="m-chk-out" hidden>
+<textarea id="m-chk" readonly rows="5" aria-label="Windows check line"></textarea>
+<p><button id="m-copy-chk" type="button" class="wide">Copy</button></p>
+<p class="muted small">Paste it in a NORMAL PowerShell window (not as administrator).</p>
+</div>
+</section>
+
+<section id="update" hidden>
+<p class="backrow"><a class="back" href="./">&larr; Approvals</a></p>
+<h2>Update your computers</h2>
+<p class="lead">You're about to review the newest HomeHub program, then approve it for your computers.</p>
+<p class="muted small">The usual way: "Update this computer" on a computer's row on your hub. From here: the newest
+program in this repository (<code>homehub_helper.py</code>, published here from HomeHub's own repository - never from the
+hub).</p>
+<details class="fold"><summary>Details (version, commit, SHA-256)</summary>
 <dl class="facts">
 <dt>Version in this repository</dt><dd id="u-ver"></dd>
-<dt>Its SHA-256 (computed by this page)</dt><dd><code id="u-sha"></code></dd>
-<dt>From commit</dt><dd><code id="u-commit"></code></dd>
+<dt>From commit</dt><dd><details class="fullid"><summary><code id="u-commit-s"></code></summary><code id="u-commit"></code></details></dd>
 <dt>Its message (the source: "helper from HomeHub &lt;commit&gt;")</dt><dd id="u-msg"></dd>
 </dl>
-<p id="u-bad" class="err" role="alert" hidden></p>
-<p><a id="u-review" class="btn" href="#" hidden>Update your computers to this version</a></p>
+<p><b>Its SHA-256</b><br><code id="u-sha"></code></p>
+<p class="muted small">Computed by this page. Each computer installs it only if the file's SHA-256 is this one and its
+version is higher than the one it runs (it tests the new version first and keeps the previous one).</p>
 </details>
+<p id="u-bad" class="err" role="alert" hidden></p>
+<div class="bar" id="u-bar" hidden><p class="what">Review the change first; one passkey tap then approves it.</p>
+<a id="u-review" class="btn" href="#" hidden>Review it, then approve</a></div>
+</section>
 
-<section id="about">
-<h2>What this covers - and what it doesn't</h2>
+<section id="about" hidden>
+<p class="backrow"><a class="back" href="./">&larr; Approvals</a></p>
+<h2>What approving does</h2>
+<p class="lead">When you approve, your passkey signs exactly what you see, and the computer checks that signature
+itself.</p>
 <ul>
 <li>Your hub can't make an approval: only this page, with your approval passkey, can. A machine checks the signature
 with the passkeys it pinned when you set it up (from GitHub, never from the hub), and refuses anything else.</li>
+<li><b>Approving a project:</b> Only the ids, the repository, the machine's key, the number and the time are signed;
+the names in brackets come from your hub and are only shown. The machine checks every signed value itself. The machine's
+key must match what its helper printed when you set it up. A "Lives at" folder, when given, is signed too. Approval links your hub shows together share one number,
+so only the first one you send counts.</li>
+<li><b>Authorizing a change:</b> your passkey signs the repository, the two versions, what it is and the time. A
+computer takes exactly the new version and checks the signature itself.</li>
+</ul>
+<details class="fold"><summary>What this does not cover, and more</summary>
+<ul>
 <li><b>Not covered:</b> someone with your GitHub account can change this page (for example to trick you into a tap).
 Machines trust your pinned passkeys, not the page's files, and a key added on GitHub is never trusted without you at
 the machine. Keep GitHub's own two-step sign-in on.</li>
@@ -323,11 +393,12 @@ account and can never be scoped to this organization.</li>
 Machines drop it the next time GitHub answers them. Deleting the file or the repository (or making it private) makes
 every machine hold: no new project, no helper update. If GitHub can't be reached, machines keep using the passkeys
 they pinned.</li>
-<li><b>Actions</b> (pause NordVPN, run admin items, update or restart the HomeHub program) come only from the fixed list above
+<li><b>Actions</b> (pause NordVPN, run admin items, update or restart the HomeHub program) come only from a fixed list
 and only with your passkey; a new kind of action only ever arrives inside an update you approved. A paused
 NordVPN turns itself back on when the minutes are up, even if the hub can't be reached.</li>
 <li><b>Only run a set-up line you made yourself</b> on this page. The machine helper never asks to be run again.</li>
 </ul>
+</details>
 </section>
 </main>
 </body>
