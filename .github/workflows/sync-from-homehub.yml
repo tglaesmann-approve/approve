@@ -66,7 +66,7 @@ jobs:
           MAX_FILE, MAX_ALL = 1_000_000, 10_000_000
           WORDING = (".txt", ".png", ".ico")             # served as text / pictures; everything else counts as code
           PROGRAM = (".py", ".ps1", ".sh")                # runs on the owner's computers (so does platform/)
-          HIDDEN = re.compile("[​-‏‪-‮⁠-⁩﻿­]")
+          HIDDEN = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u00ad]")
           SHA = os.environ["HH_SHA"]
           if not re.fullmatch(r"[0-9a-f]{40}", SHA):
               raise SystemExit("HomeHub sha looks wrong")
