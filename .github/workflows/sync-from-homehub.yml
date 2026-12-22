@@ -1,1 +1,302 @@
-.github/workflows/sync-from-homehub.yml
+# Approval repo: .github/workflows/sync-from-homehub.yml  (T-081: the owner reviews every change and taps Merge.)
+# "Sync from HomeHub": puts HomeHub's approval-page files and helper files on the branch `pending` of THIS repo and
+# opens (or updates) ONE pull request pending -> main. NOTHING reaches the live page (main, published by Pages) until the
+# owner reads the pull request on github.com and taps Merge himself. This workflow never pushes main, never merges and
+# never turns on auto-merge.
+# What it copies = an ALLOWLIST (checked in the script below): from HomeHub assets/approve-page/ the files at its top
+# level and in platform/ whose names are plain (letters, digits, . _ -) and end in .html .js .css .json .ps1 .txt .png
+# .svg .ico (never .md: GitHub Pages turns it into a web page), plus helper/*.py (flat, as before). NEVER a file named
+# approver-key.json or homehub-sync.json (in any folder), .github, sync/, dot files, links (symlinks) or anything that is
+# not a regular file; at most 1 MB a file and 10 MB in all. A file the
+# sync put there earlier (homehub-sync.json "files") that HomeHub no longer has is removed - shown in the pull request.
+# Runs only on GitHub: every 10 minutes, and when the owner presses "Run workflow" (which also restarts the schedule:
+# GitHub pauses schedules after 60 days without activity in this repo). NO poke, NO poke token, NO repository_dispatch,
+# workflow_dispatch has NO inputs; nothing sent with a run is read: it always syncs HomeHub main HEAD. Reads HomeHub with
+# the READ-ONLY token stored as the Actions secret HOMEHUB_READ (fine-grained: only tglaesmann/HomeHub, Contents:
+# Read-only). Writes only this repo's branch `pending` (rebuilt from main each time) and the pull request. It never
+# pushes to a pull request that is open: a newer version closes the old pull request and opens a fresh one.
+# The pull request's text is built only from file names, counts and HomeHub's notes file
+# (assets/approve-page/sync/NOTES.txt, quoted as the AI's words, escaped).
+# Needs, once (Settings > Actions > General > Workflow permissions; in an organization first the organization's own
+# Settings > Actions > General): "Allow GitHub Actions to create and approve pull requests".
+# Computers still take nothing without the owner's passkey review on the approval page.
+name: Sync from HomeHub
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+concurrency: sync-from-homehub
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: This repo (main = the live page)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: approve
+      - name: HomeHub (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: tglaesmann/HomeHub
+          ref: main
+          token: ${{ secrets.HOMEHUB_READ }}
+          path: homehub
+          persist-credentials: false
+      - name: Build the waiting update (allowlist only)
+        id: build
+        working-directory: approve
+        run: |
+          set -eu
+          git config user.name "HomeHub sync"
+          git config user.email "sync@users.noreply.github.com"
+          git fetch --depth=1 origin +refs/heads/pending:refs/remotes/origin/pending || true
+          HH_SHA=$(git -C ../homehub rev-parse HEAD) BODY="$RUNNER_TEMP/pr-body.md" python3 -I - <<'PY'
+          # HH-SYNC-SCRIPT-START
+          import json, os, re, stat, subprocess, time, unicodedata
+
+          SRC = "../homehub"
+          PAGE = SRC + "/assets/approve-page"
+          NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+          PAGE_EXT = (".html", ".js", ".css", ".json", ".ps1", ".txt", ".png", ".svg", ".ico")   # never .md: Pages renders it
+          NEVER = ("approver-key.json", "homehub-sync.json")
+          MAX_FILE, MAX_ALL = 1_000_000, 10_000_000
+          WORDING = (".txt", ".png", ".ico")             # served as text / pictures; everything else counts as code
+          PROGRAM = (".py", ".ps1", ".sh")                # runs on the owner's computers (so does platform/)
+          HIDDEN = re.compile("[​-‏‪-‮⁠-⁩﻿­]")
+          SHA = os.environ["HH_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}", SHA):
+              raise SystemExit("HomeHub sha looks wrong")
+
+
+          def git(*a):
+              return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout
+
+
+          def same(*a):
+              return subprocess.run(["git", "diff", "--cached", "--quiet", *a]).returncode == 0
+
+
+          def allowed(rel):
+              parts = rel.split("/")
+              if parts[-1] in NEVER or not all(NAME.fullmatch(p) for p in parts):
+                  return False
+              ext = os.path.splitext(rel)[1].lower()
+              if len(parts) == 1:
+                  return ext in PAGE_EXT or ext == ".py"
+              return len(parts) == 2 and parts[0] == "platform" and ext in PAGE_EXT
+
+
+          def real_dir(p):
+              try:
+                  return stat.S_ISDIR(os.lstat(p).st_mode)
+              except OSError:
+                  return False
+
+
+          def regular(p):
+              try:
+                  st = os.lstat(p)
+              except OSError:
+                  return None
+              return st if stat.S_ISREG(st.st_mode) else None
+
+
+          def bad_chars(t):
+              return sum(1 for c in t if HIDDEN.match(c) or (unicodedata.category(c) in ("Cc", "Cf") and c not in "\t\n\r"))
+
+
+          # ---- what HomeHub has (allowlist; regular files only; size caps)
+          page_ok = real_dir(SRC + "/assets") and real_dir(PAGE)
+          dirs = ([(PAGE, "", PAGE_EXT), (PAGE + "/platform", "platform/", PAGE_EXT)] if page_ok else []) \
+              + [(SRC + "/helper", "", (".py",))]
+          skipped, wanted, total, cands, odd = [], {}, 0, [], 0
+          for d, prefix, exts in dirs:
+              if not real_dir(d):
+                  continue
+              for n in sorted(os.listdir(d)):
+                  rel = prefix + n
+                  if real_dir(d + "/" + n):
+                      continue                      # folders: only platform/ (above); never sync/ or .github
+                  if not allowed(rel) or os.path.splitext(n)[1].lower() not in exts:
+                      if n in NEVER or n.startswith("."):
+                          pass
+                      elif all(NAME.fullmatch(p) for p in rel.split("/")):   # only plain names are ever printed
+                          skipped.append(f"{rel} (not on the list of files the sync copies)")
+                      else:
+                          odd += 1
+                      continue
+                  cands.append((rel, d + "/" + n))
+          for rel, path in cands:
+              st = regular(path)
+              if st is None:
+                  skipped.append(f"{rel} (a link or not a regular file)")
+              elif st.st_size > MAX_FILE:
+                  skipped.append(f"{rel} (bigger than 1 MB)")
+              elif rel in wanted:
+                  skipped.append(f"{rel} (two files with this name)")
+              elif total + st.st_size > MAX_ALL:
+                  skipped.append(f"{rel} (over 10 MB in all)")
+              else:
+                  wanted[rel] = path
+                  total += st.st_size
+
+          # ---- this repo (main): platform/ must be a plain folder (never follow a link out of the checkout)
+          if os.path.lexists("platform") and not real_dir("platform"):
+              raise SystemExit("platform in this repo is not a plain folder: stopping")
+          prev_files, prev_sha = [], ""
+          try:
+              with open("homehub-sync.json", encoding="utf-8") as f:
+                  old = json.load(f)
+              if isinstance(old, dict):
+                  prev_files = [x for x in old.get("files") or [] if isinstance(x, str) and allowed(x)]
+                  if isinstance(old.get("sha"), str) and re.fullmatch(r"[0-9a-f]{7,40}", old["sha"]):
+                      prev_sha = old["sha"]
+          except (OSError, ValueError):
+              pass
+          touched = set()
+          for rel, path in wanted.items():
+              with open(path, "rb") as f:
+                  data = f.read(MAX_FILE + 1)
+              if rel.startswith("platform/"):
+                  os.makedirs("platform", exist_ok=True)
+              if os.path.islink(rel):
+                  os.remove(rel)
+              with open(rel, "wb") as f:
+                  f.write(data)
+              touched.add(rel)
+          for rel in sorted(r for r in prev_files if r not in wanted and os.path.lexists(r)):
+              os.remove(rel)                        # only files an earlier sync put there (and on the allowlist)
+              touched.add(rel)
+          if touched:
+              git("add", "-A", "--", *sorted(touched))
+
+          out = os.environ.get("GITHUB_OUTPUT") or os.devnull
+          if same("HEAD"):
+              print(f"Nothing waiting: the live page already has HomeHub {SHA[:7]}'s files.")
+              with open(out, "a") as f:
+                  f.write("differs=0\nchanged=0\n")
+              raise SystemExit(0)
+          has_pending = subprocess.run(["git", "rev-parse", "--verify", "-q", "refs/remotes/origin/pending"],
+                                       capture_output=True).returncode == 0
+          changed = not has_pending or not same("refs/remotes/origin/pending", "--", ".", ":!homehub-sync.json")
+
+          # ---- the pull request's text: file names (checked above), counts, the notes file (the AI's words, escaped)
+          ns = {}
+          for l in git("diff", "--cached", "--no-renames", "--name-status", "HEAD").splitlines():
+              if "\t" in l:
+                  s, rel = l.split("\t", 1)
+                  ns[rel] = s
+          rows = []
+          for l in git("diff", "--cached", "--no-renames", "--numstat", "HEAD").splitlines():
+              a, d, rel = l.split("\t", 2)
+              if rel == "homehub-sync.json" or not allowed(rel):
+                  continue
+              ext = os.path.splitext(rel)[1].lower()
+              kind = ("program" if ext in PROGRAM or rel.startswith("platform/") else
+                      "wording" if ext in WORDING else "page")
+              rows.append((rel, kind, ns.get(rel, "M"), a, d))
+          order = {"program": 0, "page": 1, "wording": 2}
+          rows.sort(key=lambda r: (order[r[1]], r[0]))
+          cnt = {k: sum(1 for r in rows if r[1] == k) for k in order}
+          what = {"program": "computer program (runs on your computers)",
+                  "page": "approval page (the code of the page where you sign)", "wording": "wording or picture"}
+          verb = {"A": "new", "D": "removed", "M": "changed"}
+          lines = [f"## Your approval site: {len(rows)} change{'s' if len(rows) != 1 else ''} waiting for you", "",
+                   f"From HomeHub `{SHA[:7]}`. **Nothing here is live until you tap Merge.** Your computers still "
+                   "take nothing without your passkey on the approval page.", "",
+                   f"**{len(rows)} changes: {cnt['wording']} wording, {cnt['page']} approval page, "
+                   f"{cnt['program']} computer program.**", ""]
+          bad = []
+          for rel, kind, st, a, d in rows[:200]:
+              n_hidden = 0
+              if st != "D" and os.path.splitext(rel)[1].lower() not in (".png", ".ico"):
+                  with open(rel, "rb") as f:
+                      n_hidden = bad_chars(f.read().decode("utf-8", "replace"))
+              if n_hidden:
+                  bad.append(rel)
+              size = "binary file" if a == "-" else f"+{a} / -{d} lines"
+              flag = "**COMPUTER PROGRAM** - " if kind == "program" else ""
+              warn = f" - **{n_hidden} HIDDEN CHARACTERS: do not merge, tell your AI**" if n_hidden else ""
+              lines.append(f"- {flag}`{rel}`: {what[kind]}, {verb.get(st[:1], 'changed')}, {size}{warn}")
+          if len(rows) > 200:
+              lines.append(f"- ... and {len(rows) - 200} more (see Files changed)")
+          if bad:
+              lines += ["", "**STOP: hidden characters were found (listed above). Do not merge. Tell your AI.**"]
+          if skipped or odd:
+              lines += ["", "Left out on purpose (never copied):"] + [f"- `{s}`" for s in skipped[:30]]
+          if odd:
+              lines.append(f"- {odd} file{'s' if odd != 1 else ''} with unusual names (not copied)")
+          note = ""
+          if regular(PAGE + "/sync/NOTES.txt") and page_ok and real_dir(PAGE + "/sync"):
+              with open(PAGE + "/sync/NOTES.txt", "rb") as f:
+                  note = f.read(8000).decode("utf-8", "replace")
+          note = "".join(c for c in note if c in "\n\t" or not bad_chars(c))
+          note = note.replace("`", "'").replace("~", "-")
+          note = "\n".join(note.splitlines()[:60])[:4000].strip()
+          if note:
+              lines += ["", "### Notes from your AI (written by the AI on the hub - may be wrong)", "", "```text", note,
+                        "```"]
+          lines += ["", "### How to review this on your phone", "",
+                    "1. Tap **Files changed** (a tab near the top of this page, next to Conversation).",
+                    "2. Each file shows only what changes: lines on a **red** background with a minus (-) are taken "
+                    "out, lines on a **green** background with a plus (+) are added. Grey lines stay as they are.",
+                    "3. Look at the computer programs first (marked above). Anything you didn't expect or don't "
+                    "understand: don't merge - ask your AI.",
+                    "4. If GitHub shows a yellow warning about hidden or bidirectional (Unicode) characters in a "
+                    "file: **do not merge**. Tell your AI.",
+                    "5. All as expected? Go back to **Conversation**, scroll to the bottom, tap the green **Merge pull "
+                    "request**, then **Confirm merge**. The live page updates a minute or two later.",
+                    "6. Not happy? Tap **Close pull request** at the bottom. Nothing changes.", "",
+                    "If a newer update arrives while you read, this page changes: reload it and look again before you "
+                    "merge. This pull request is never merged by itself."]
+          with open(os.environ["BODY"], "w", encoding="utf-8") as f:
+              f.write("\n".join(lines)[:60000] + "\n")
+          if changed:
+              stamp = {"sha": SHA, "prev": prev_sha or SHA, "t": int(time.time()), "files": sorted(wanted)}
+              with open("homehub-sync.json", "w", encoding="utf-8") as f:
+                  f.write(json.dumps(stamp) + "\n")
+              git("add", "--", "homehub-sync.json")
+          with open(out, "a") as f:
+              f.write(f"differs=1\nchanged={1 if changed else 0}\n")
+          print(f"{len(rows)} changes waiting; new commit: {changed}")
+          # HH-SYNC-SCRIPT-END
+          PY
+      - name: Put it on branch pending + one pull request (never main, never merged here)
+        if: steps.build.outputs.differs == '1'
+        working-directory: approve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGED: ${{ steps.build.outputs.changed }}
+        run: |
+          set -eu
+          SHA=$(git -C ../homehub rev-parse --short=7 HEAD)
+          TITLE="Approval site update waiting for your review (HomeHub $SHA)"
+          R="$GITHUB_REPOSITORY"
+          OPEN=$(gh pr list --repo "$R" --head pending --base main --state open \
+            --json number,isCrossRepository --jq 'map(select(.isCrossRepository == false)) | .[0].number // empty')
+          if [ "$CHANGED" = "1" ]; then
+            # NEVER push to a pull request he may be reading: close it first, then a FRESH pull request for the new
+            # version (so Merge can only ever merge what that pull request showed). pending = main + the new files.
+            if [ -n "$OPEN" ]; then
+              gh pr close "$OPEN" --repo "$R" --comment "A newer update replaced this one (see the new pull request). Nothing from here went live."
+            fi
+            git commit -q -m "waiting for review: HomeHub $SHA"
+            git push --force origin HEAD:refs/heads/pending
+            gh pr create --repo "$R" --base main --head pending --title "$TITLE" --body-file "$RUNNER_TEMP/pr-body.md"
+          elif [ -z "$OPEN" ]; then
+            # same files as branch pending: open a pull request only if that version never had one (a version he
+            # closed is not offered again; it comes back only when HomeHub changes)
+            HEAD_SHA=$(git ls-remote origin refs/heads/pending | cut -f1)
+            [ -n "$HEAD_SHA" ] || exit 0
+            SEEN=$(gh pr list --repo "$R" --head pending --base main --state all --limit 50 \
+              --json headRefOid,isCrossRepository \
+              --jq "map(select(.isCrossRepository == false and .headRefOid == \"$HEAD_SHA\")) | length")
+            if [ "$SEEN" = "0" ]; then
+              gh pr create --repo "$R" --base main --head pending --title "$TITLE" --body-file "$RUNNER_TEMP/pr-body.md"
+            fi
+          fi
+          echo "An update waits for your review: open the pull request, look at Files changed, then Merge." >> "$GITHUB_STEP_SUMMARY"
