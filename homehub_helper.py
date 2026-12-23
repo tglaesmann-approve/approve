@@ -101,12 +101,16 @@ import urllib.parse
 import urllib.request
 
 VERSION = 1              # the signed message format (homehub/machines.py)
-HELPER_VERSION = 12      # this file's own version: a signed update must name a HIGHER one (no downgrade)
+HELPER_VERSION = 13      # this file's own version: a signed update must name a HIGHER one (no downgrade)
 # 11 (T-053, 2026-12-20): an approval may carry "lives at <path>" (a POINTER project): <projects>/<id>/ then holds
 # only POINTER_FILE, the pointed-to folder is never cloned into, moved, written or opened; <projects>/PROJECTS.md is a
 # view written here. Helpers before 11 refuse such an offer as "shape" (an unknown field) and the hub says "update
 # this computer first".
-HELPER_DATE = "2026-12-20"
+# 13 (T-041, 2026-12-22): a project allowed here (not a pointer) is CLONED into <projects>/<id> with this computer's own
+# git sign-in (GCM) right after the offer is taken; later checks pull (--ff-only) only when the copy has no local changes.
+# Nothing from the repository ever runs (no hooks, no submodules, no LFS download, no filters of its own). The check's
+# "places" items carry the copy's word ("g"); a hub from before 13 refuses that ("bad") and gets places no more.
+HELPER_DATE = "2026-12-22"
 MAX_ANSWER = 256 * 1024   # the hub caps its answers below this (homehub/machines.py MAX_ANSWER)
 NAMESPACE = "homehub-machine"
 REPORT_KEYS = ("python", "git", "github_login", "claude_installed", "claude_signed_in", "projects_folder")
@@ -115,8 +119,8 @@ WORDS = {"python": "Python 3.9 or newer", "git": "Git", "github_login": "A Git l
          "projects_folder": "The projects folder"}
 HINTS = {"python": "Install Python 3.9 or newer.",
          "git": "Install Git.",
-         "github_login": "Sign in to GitHub on this computer: `gh auth login`, or add an SSH key to your GitHub "
-                         "account (`ssh -T git@github.com` must greet you).",
+         "github_login": "Sign in to GitHub with the helper's own sign-in: run the helper's set-up again "
+                         "(it runs `git credential-manager github login`).",
          "claude_installed": "Install Claude Code for this user (see Anthropic's install page).",
          "claude_signed_in": "Run `claude` once and sign in.",
          "projects_folder": "Make the projects folder, or set the machine up again and pick another one."}
@@ -644,6 +648,11 @@ MAX_PLACES = 60   # T-053b: same cap as the hub (machines.MAX_PLACES)
 POINTER_FILE = ".homehub-pointer"   # T-053: the ONLY file in <projects>/<id>/ of a project that lives elsewhere
 VIEW_FILE = "PROJECTS.md"           # T-053: <projects>/PROJECTS.md, a VIEW rewritten here, never read back
 MAX_PATH = 240
+# T-041: the copy of a project's repository in <projects>/<id> (helper 13). The words the hub shows ("g" in places):
+GIT_WORDS = ("cloned", "updated", "current", "changed", "failed", "other", "nogit")
+GIT_BASE = "https://github.com/"   # the ONLY place a copy comes from (tests point the module's own value elsewhere)
+BIG_KB = 500 * 1024                # a repository GitHub says is at least this big is cloned shallow (--depth 1)
+CLONE_TIMEOUT, PULL_TIMEOUT = 1800, 600
 _PATH_POSIX = re.compile(r"/[\x20-\x7e]*")
 _PATH_WIN = re.compile(r"[A-Za-z]:\\[\x20-\x7e]*")
 # signed helper updates: the challenge's domain word (assets/approve-page/approve.js + homehub/machines.py: the same)
@@ -1033,7 +1042,7 @@ def pointer_folder_ok(folder: str) -> None:
 
 
 def clone_target(base: str, pid: str, ent: dict) -> str | None:
-    """T-041 (clone-on-approve, later) MUST ask this first: where a project may be cloned, or None for a POINTER
+    """T-041 (copy_project, clone-on-approve) asks this first: where a project may be cloned, or None for a POINTER
     project (it lives elsewhere: nothing is ever cloned for it, there or anywhere)."""
     if not isinstance(ent, dict) or ent.get("path"):
         return None
@@ -1112,6 +1121,291 @@ def write_view(base: str, lst: dict) -> None:
         os.replace(tmp, vf)   # replaces a link itself, never writes through one
     except OSError:
         pass
+
+
+# ---------------------------------------------------------------- T-041: the project's own copy (helper 13)
+def _git_env() -> dict:
+    """The environment of every git call here: no GIT_* variable of the caller's (GIT_DIR, GIT_CONFIG_*, GIT_SSH ...
+    can't redirect it), never a prompt (GIT_TERMINAL_PROMPT=0, GCM_INTERACTIVE=never: a background run must not hang on
+    a sign-in window; GIT_ASKPASS empty and no SSH_ASKPASS*: no password window either), no LFS download
+    (GIT_LFS_SKIP_SMUDGE=1)."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith("GIT_") and not k.upper().startswith("SSH_ASKPASS")}
+    env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GIT_LFS_SKIP_SMUDGE="1", GIT_ASKPASS="")
+    return env
+
+
+def _git_cmd(git: str, args: list) -> list:
+    """git with the settings that keep the repository's content from running anything: hooks point at the null device
+    (core.hooksPath=NUL on Windows), no fsmonitor, no submodules, only GIT_BASE's protocol, no LFS requirement,
+    GCM never interactive. NOTE: -c does NOT neutralise a folder's own .git/config (filters, credential helpers,
+    core.worktree, include ...): an existing folder is only ever handed to git after local_config_ok() passed."""
+    scheme = urllib.parse.urlsplit(GIT_BASE).scheme
+    return [git, "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
+            "-c", "protocol.allow=never", "-c", f"protocol.{scheme}.allow=always", "-c", "filter.lfs.required=false",
+            "-c", "credential.interactive=never", "-c", "advice.detachedHead=false", *args]
+
+
+def _git(git: str, args: list, timeout: int) -> tuple:
+    """One FIXED git command of this file through _proc (never one from the hub): (exit code, stdout); 127 = it
+    couldn't run or took too long (the child is stopped)."""
+    try:
+        r = _proc(subprocess.run, _git_cmd(git, args), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+                  env=_git_env(), check=False)
+        return r.returncode, r.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+
+
+def clone_url(repo: str) -> str:
+    return GIT_BASE + repo + ".git"
+
+
+def _same_url(url: str, repo: str) -> bool:
+    def norm(u: str) -> str:
+        u = u.strip().rstrip("/")
+        return (u[:-4] if u.lower().endswith(".git") else u).lower()
+    return bool(url) and norm(url) == norm(clone_url(repo))
+
+
+def origin_url(folder: str) -> str:
+    """remote "origin"'s url from <folder>/.git/config, READ AS TEXT (no git runs in a folder this helper didn't
+    clone before it is known to be the project's): .git a real folder, config a plain file <= 64 KB; '' otherwise."""
+    gd = os.path.join(folder, ".git")
+    cf = os.path.join(gd, "config")
+    try:
+        if not stat.S_ISDIR(os.lstat(gd).st_mode) or not stat.S_ISREG(os.lstat(cf).st_mode) \
+                or os.lstat(cf).st_size > 64 * 1024:
+            return ""
+        with open(cf, encoding="utf-8", errors="replace") as f:
+            text = f.read(64 * 1024)
+    except OSError:
+        return ""
+    sec = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            sec = re.sub(r"\s+", " ", line).lower()
+            continue
+        m = re.fullmatch(r"url\s*=\s*(.*)", line, re.I)
+        if m and sec == '[remote "origin"]':
+            return m.group(1).strip().strip('"')
+    return ""
+
+
+_CORE_KEYS = {"repositoryformatversion": r"[01]", "filemode": r"true|false", "bare": r"false",
+              "logallrefupdates": r"true|false", "symlinks": r"true|false", "ignorecase": r"true|false",
+              "precomposeunicode": r"true|false"}
+_REFSPEC = re.compile(r"\+?refs/heads/[A-Za-z0-9._/*-]{1,200}:refs/remotes/origin/[A-Za-z0-9._/*-]{1,200}")
+_MERGE = re.compile(r"refs/heads/[A-Za-z0-9._/-]{1,200}")
+_BRANCH_SEC = re.compile(r'\[branch "([A-Za-z0-9._/-]{1,200})"\]')
+_EXTENSIONS = {"refstorage": "reftable", "objectformat": "sha256"}   # newer git's defaults; ONLY with format version 1
+_PLAIN = re.compile(r"[\x20-\x7e]{1,200}")         # [user] name / email ('"', '\\', ';', '#' are refused before)
+_BRANCH_VAL = re.compile(r"[A-Za-z0-9._/-]{1,200}")
+
+
+def local_config_ok(folder: str, repo: str) -> bool:
+    """T-041 review: the ONLY gate before any git command runs in an EXISTING folder. git reads a folder's own
+    .git/config whatever -c says (a filter's clean command, credential.helper=!cmd, core.askPass, core.worktree,
+    url.*.insteadOf, http.proxy, include / includeIf all run or redirect), so it is read here AS TEXT against an
+    allowlist: [core] repositoryformatversion 0 / filemode / bare false / logallrefupdates / symlinks / ignorecase /
+    precomposeunicode, [remote "origin"] url (== that repo's one address) + fetch (a plain refspec), [branch "<name>"]
+    remote = origin + merge. Nothing else: no other section or key, no include, no continuation line, no key without
+    a value. Also refused: .git not a plain folder, a .git/commondir or .git/config.worktree, a non-empty
+    .git/info/attributes. False = "other" (the folder is not touched)."""
+    gd = os.path.join(folder, ".git")
+    cf = os.path.join(gd, "config")
+    try:
+        if not stat.S_ISDIR(os.lstat(gd).st_mode) or not stat.S_ISREG(os.lstat(cf).st_mode) \
+                or os.lstat(cf).st_size > 64 * 1024:
+            return False
+        for x in ("commondir", "config.worktree"):
+            if os.path.lexists(os.path.join(gd, x)):
+                return False
+        ia = os.path.join(gd, "info", "attributes")
+        if os.path.lexists(ia) and (not stat.S_ISREG(os.lstat(ia).st_mode) or os.lstat(ia).st_size > 0):
+            return False
+        with open(cf, "rb") as f:
+            raw = f.read(64 * 1024 + 1)
+        text = raw.decode("ascii")
+    except (OSError, UnicodeDecodeError):
+        return False
+    sec, url, version, ext = "", "", "", False
+    for line in text.split("\n"):   # "\n" only (splitlines would also split on \x0b \x0c \x1c-\x1e ...)
+        if line.endswith("\r"):
+            line = line[:-1]
+        if any((c < " " and c != "\t") or c == "\x7f" for c in line):
+            return False
+        line = line.strip(" \t")
+        if not line or line[0] in "#;":
+            continue
+        if line.endswith("\\"):
+            return False
+        if line.startswith("["):
+            if line.lower() == "[core]":
+                sec = "core"
+            elif line == '[remote "origin"]':
+                sec = "origin"
+            elif _BRANCH_SEC.fullmatch(line):
+                sec = "branch"
+            elif line.lower() == "[extensions]":
+                sec = "extensions"
+            elif line.lower() == "[user]":
+                sec = "user"
+            else:
+                return False
+            continue
+        m = re.fullmatch(r"([A-Za-z][A-Za-z0-9-]*)\s*=\s*(.*)", line)
+        if not m or not sec:
+            return False
+        k, v = m.group(1).lower(), m.group(2).strip()
+        if v.startswith('"') and v.endswith('"') and len(v) >= 2:
+            v = v[1:-1]
+        if any(c in v for c in '"\\;#'):
+            return False
+        if sec == "core":
+            if k == "repositoryformatversion" and v in ("0", "1"):
+                version = v
+            elif k == "repositoryformatversion" or k not in _CORE_KEYS \
+                    or not re.fullmatch(_CORE_KEYS[k], v.lower()):
+                return False
+        elif sec == "extensions":
+            if _EXTENSIONS.get(k) != v.lower():
+                return False
+            ext = True
+        elif sec == "user":
+            if k not in ("name", "email") or not _PLAIN.fullmatch(v):
+                return False
+        elif sec == "origin":
+            if k == "url" and not url and _same_url(v, repo):
+                url = v
+            elif not (k == "fetch" and _REFSPEC.fullmatch(v)):
+                return False
+        elif not ((k == "remote" and v == "origin") or (k == "merge" and _MERGE.fullmatch(v))
+                  or (k == "vscode-merge-base" and _BRANCH_VAL.fullmatch(v))):
+            return False
+    return bool(url) and (version == "1") == ext   # format 1 only WITH the allowed extensions, and they only with 1
+
+
+def repo_size_kb(repo: str) -> int | None:
+    """GitHub's size of the repository in KB (api.github.com, no token): None when it won't say (private, offline)."""
+    try:
+        info = _gh_json(f"/repos/{repo}", 512 * 1024)
+    except (HelperError, OSError, ValueError):
+        return None
+    v = info.get("size") if isinstance(info, dict) else None
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _drop_partial(tmp: str) -> bool:
+    """Remove the helper's own temp clone folder (a real folder only; rmtree never follows links). False = it is
+    something else (a link / a file) and stays."""
+    if not os.path.lexists(tmp):
+        return True
+    if os.path.islink(tmp) or not os.path.isdir(tmp):
+        return False
+    try:
+        shutil.rmtree(tmp)
+    except OSError:
+        return False
+    return not os.path.lexists(tmp)
+
+
+def _clone(git: str, folder: str, repo: str) -> str:
+    """git clone of GIT_BASE<repo>.git into a temp sibling <projects>/.<id>.partial the helper makes (no submodules, no
+    templates = no hooks copied, --depth 1 when GitHub says it is big), checked, then renamed to <id> (an empty <id>
+    folder is replaced). "cloned" / "failed" (also: the temp name holds what can't be removed). A failure removes
+    the temp only: a folder that was there before is never emptied."""
+    base, pid = os.path.split(folder)
+    tmp = os.path.join(base, "." + pid + ".partial")
+    if not _drop_partial(tmp):   # an earlier run's leftover of ours goes first
+        return "failed"          # a half copy (or a link / file at its name) that couldn't be cleaned up
+    size = repo_size_kb(repo)
+    depth = ["--depth", "1"] if size is not None and size >= BIG_KB else []
+    code, _ = _git(git, ["clone", "--no-recurse-submodules", "--template=", *depth, "--", clone_url(repo), tmp],
+                   CLONE_TIMEOUT)
+    try:
+        if code == 0 and os.path.isdir(tmp) and not os.path.islink(tmp) and local_config_ok(tmp, repo):
+            if os.path.lexists(folder):
+                os.rmdir(folder)     # only an EMPTY folder (copy_project checked; rmdir refuses anything else)
+            os.rename(tmp, folder)
+            return "cloned"
+    except OSError:
+        pass
+    _drop_partial(tmp)
+    return "failed"
+
+
+def _pull(git: str, folder: str, repo: str) -> str:
+    """A later check: pull only when the copy has no changes to tracked files (untracked files stay; git itself refuses
+    to overwrite them), fast-forward only. "changed" (not pulled) / "updated" / "current" / "failed"; "other" when
+    local_config_ok fails before any of its git calls (checked again before EACH one: a narrower swap window)."""
+    def run(args: list, timeout: int) -> tuple | None:
+        return _git(git, ["-C", folder, *args], timeout) if local_config_ok(folder, repo) else None
+    r = run(["status", "--porcelain", "--untracked-files=no"], PULL_TIMEOUT)
+    if r is None:
+        return "other"
+    if r[0] != 0:
+        return "failed"
+    if r[1].strip():
+        return "changed"
+    r1 = run(["rev-parse", "HEAD"], 60)
+    r = run(["pull", "--ff-only", "--no-rebase", "--no-recurse-submodules"], PULL_TIMEOUT) if r1 else None
+    if r is None:
+        return "other"
+    if r[0] != 0:
+        return "failed"
+    r2 = run(["rev-parse", "HEAD"], 60)
+    if r2 is None:
+        return "other"
+    (c1, h1), (c2, h2) = r1, r2
+    return "updated" if c1 == 0 and c2 == 0 and h1.strip() != h2.strip() else "current"
+
+
+def copy_project(base: str, pid: str, ent: dict, git: str) -> str:
+    """One allowed project's copy in <projects>/<id> (the folder re-derived and re-checked HERE, at use): new or empty =
+    clone; the project's own clone (its .git/config read as text: local_config_ok) = pull when clean; anything else =
+    "other" (never touched, moved or deleted). '' for a POINTER project (clone_target: nothing is ever cloned)."""
+    try:
+        folder = clone_target(base, pid, ent)
+    except Refused:
+        return "other"   # a link or a file where the folder should be
+    if folder is None:
+        return ""
+    if not repo_ok(ent.get("repo")):
+        return "failed"
+    if not git:
+        return "nogit"
+    try:
+        empty = not os.path.lexists(folder) or not os.listdir(folder)
+    except OSError:
+        return "other"
+    if empty:
+        return _clone(git, folder, ent["repo"])
+    if not local_config_ok(folder, ent["repo"]):   # BEFORE any git command in it (-c can't make its config safe)
+        return "other"
+    return _pull(git, folder, ent["repo"])
+
+
+def git_round(conf: dict, lst: dict) -> dict:
+    """After the offers: every project this computer's OWN list allows (never a pointer) gets its copy cloned or
+    pulled; the word is kept in the entry ("git", told to the hub in the check's places). {id: word}."""
+    base = str(conf.get("folder") or "")
+    git = _which("git")
+    out = {}
+    for pid, ent in sorted(lst["projects"].items()):
+        if not isinstance(ent, dict) or not _ID.fullmatch(pid) or ent.get("path"):
+            continue
+        word = copy_project(base, pid, ent, git)
+        if word:
+            ent["git"], ent["git_at"] = word, int(time.time())
+            out[pid] = word
+    return out
+
+
+GIT_SAY = {"cloned": "copied from GitHub", "updated": "brought up to date", "current": "up to date",
+           "changed": "has changes here: not updated", "failed": "could not be copied or updated (GitHub sign-in?)",
+           "other": "its folder holds something else: left alone", "nogit": "Git isn't installed"}
 
 
 def _client(raw: bytes) -> dict:
@@ -1504,7 +1798,7 @@ def sync(conf: dict, p: dict, quiet: bool = False, hold: bool = False, take_offe
     update, check each here, save the list, tell the hub the result. Returns {"added", "removed", "refused", "new",
     "update"}. hold (GitHub says the key file is gone, or no key is trusted): the "off" list is still applied (it only
     takes away), but no offer and no update is taken."""
-    out = {"added": [], "removed": [], "refused": [], "new": [], "update": "", "lists": []}
+    out = {"added": [], "removed": [], "refused": [], "new": [], "update": "", "lists": [], "git": {}}
     trust = _load_json(p["trust"], None)
     try:
         trust = clean_trust(trust)
@@ -1580,6 +1874,10 @@ def sync(conf: dict, p: dict, quiet: bool = False, hold: bool = False, take_offe
              + (f" lives-at={ent['path']}" if ent.get("path") else ""))
     lst["refused"] = dict(sorted(lst["refused"].items(), key=lambda kv: -kv[1]["n"])[:MAX_LIST])
     _save_private(p["list"], lst)
+    if take_offers and not ADMIN_MODE and not UNTESTED:
+        out["git"] = git_round(conf, lst)   # T-041: clone what is allowed here, pull clean copies (nothing runs)
+        if out["git"]:
+            _save_private(p["list"], lst)
     if not ADMIN_MODE:
         write_view(conf["folder"], lst)   # T-053: PROJECTS.md, a view only (never read back)
     if upd is not None and not ADMIN_MODE:
@@ -1616,6 +1914,10 @@ def sync(conf: dict, p: dict, quiet: bool = False, hold: bool = False, take_offe
         for pid, ent in sorted(lst["projects"].items()):
             if isinstance(ent, dict) and ent.get("path"):
                 print(f"  {pid}: lives at {ent['path']} ({where(conf['folder'], pid, ent)})")
+        for pid, word in sorted(out["git"].items()):
+            print(f"  {pid}: its copy in the projects folder {GIT_SAY[word]}")
+            if word == "failed":
+                print("    " + HINTS["github_login"])
     return out
 
 
@@ -1851,8 +2153,9 @@ def places_field(conf: dict, p: dict | None = None) -> dict:
     try:
         lst = load_list(p or _paths())["projects"]
         base = str(conf.get("folder") or "")
-        items = [{"id": pid, "v": where(base, pid, ent)} for pid, ent in sorted(lst.items())
-                 if isinstance(ent, dict) and _ID.fullmatch(pid)][:MAX_PLACES]
+        items = [{"id": pid, "v": where(base, pid, ent),
+                  **({"g": ent["git"]} if ent.get("git") in GIT_WORDS and not ent.get("path") else {})}
+                 for pid, ent in sorted(lst.items()) if isinstance(ent, dict) and _ID.fullmatch(pid)][:MAX_PLACES]
     except (OSError, ValueError, KeyError):
         items = []
     return {"items": items}
@@ -4355,7 +4658,12 @@ def check(_a) -> int:
         trust, hold, lines = refresh(p, trust)
         for x in lines:
             print(x)
-    sync(conf, p, hold=hold)
+    out = sync(conf, p, hold=hold)
+    if out.get("git"):   # T-041: the copies' words reach the hub now, not only at the next heartbeat
+        try:
+            send_check(conf, p, beat_fields(conf, rep, _every(conf.get("every")), False))
+        except HelperError:
+            pass
     return 0
 
 
